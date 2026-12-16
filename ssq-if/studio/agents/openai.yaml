@@ -1,0 +1,11 @@
+interface:
+  display_name: 梦向情欲叙事工坊
+  short_description: 面向梦向、乙女、多人关系、成人场景与长篇连载的专业创作系统
+  default_prompt: 使用 $dreamship-fiction-studio 为我的梦向同人规划并撰写一段遵循逐对 CP 边界、人物鲜活的剧情。
+policy:
+  products:
+  - chatgpt
+  - codex
+  - api
+  - atlas
+  allow_implicit_invocation: true
