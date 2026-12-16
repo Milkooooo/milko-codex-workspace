@@ -5,6 +5,7 @@ import argparse
 
 ROOT = Path(__file__).resolve().parents[1]
 BOOKS = {
+    "动物园": ("books/SSQ-zoo.txt", r"^第[一二三四五六七八九十]+章　.+"),
     "公寓": ("books/SSQ-xingfu-r1.txt", r"^第[一二三四五六七八九十]+章　.+"),
     "十一秒": ("books/SSQ-11s-v2.txt", r"^[一二三四五六七八九十]+　.+"),
     "参考": ("reference/原书.txt", r"^第\d+章.*"),
@@ -18,7 +19,7 @@ def chapters(book):
 
 def main():
     p=argparse.ArgumentParser(description=__doc__)
-    p.add_argument("name",nargs="?",default="接续",help="接续、角色全名、公寓、十一秒、参考")
+    p.add_argument("name",nargs="?",default="接续",help="接续、角色全名、动物园、公寓、十一秒、参考")
     p.add_argument("chapter",nargs="?",type=int,help="第几章，按原文顺序")
     p.add_argument("--find",help="只显示关键字上下文")
     p.add_argument("--full",action="store_true",help="取完整指定章或角色原卡")
