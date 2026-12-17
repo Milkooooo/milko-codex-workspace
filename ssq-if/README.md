@@ -8,7 +8,9 @@
 
 |要找什么|路径与用途|
 |---|---|
-|当前写到哪儿|[接续点](NOW.md)、[原卷双档文字](author/原卷双档.md)、[工作流 1.3](author/工作流.md)。01.1 卷二四日扩写版。|
+|当前写到哪儿|[接续点](NOW.md)、[原卷双档文字](author/原卷双档.md)、[工作流 1.4](author/工作流.md)。01.2 卷二时间视角精修。|
+|动物园 R2.1|[TXT](books/SSQ-zoo-r2-1.txt)、[Word](books/SSQ-zoo-r2-1.docx)、[EPUB](books/SSQ-zoo-r2-1.epub)、[四日折页](books/SSQ-zoo-r2-guide.html)、[卷二接续（剧透）](author/02-r2-1/04-定稿接续.md)、[对照与双档](author/02-r2-1/)。|
+|叙事时间|[即时叙事](guide/即时叙事.md)与人物语言同查。检索“动物园”默认 R2.1。|
 |动物园四日版|[TXT](books/SSQ-zoo-r2.txt)、[Word](books/SSQ-zoo-r2.docx)、[EPUB](books/SSQ-zoo-r2.epub)、[游客折页](books/SSQ-zoo-r2-guide.html)、[卷二接续（剧透）](author/02-r2/04-定稿接续.md)、[复跑与双档](author/02-r2/)。|
 |动物园初版|[TXT](books/SSQ-zoo.txt)、[Word](books/SSQ-zoo.docx)、[EPUB](books/SSQ-zoo.epub)、[游客折页](books/SSQ-zoo-guide.html)、[卷二接续（剧透）](author/02/04-定稿接续.md)、[复跑与双档](author/02/)。|
 |整卷尺度、边界与复核|[Raw＋](guide/RawPlus.md)、[交付](guide/交付.md)、[计数](tools/count.py)。早期单篇比例只在各自原任务中成立。|
