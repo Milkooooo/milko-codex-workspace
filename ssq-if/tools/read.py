@@ -5,7 +5,8 @@ import argparse
 
 ROOT = Path(__file__).resolve().parents[1]
 BOOKS = {
-    "动物园": ("books/SSQ-zoo.txt", r"^第[一二三四五六七八九十]+章　.+"),
+    "动物园": ("books/SSQ-zoo-r2.txt", r"^第[一二三四五六七八九十]+章　.+"),
+    "动物园初版": ("books/SSQ-zoo.txt", r"^第[一二三四五六七八九十]+章　.+"),
     "公寓": ("books/SSQ-xingfu-r1.txt", r"^第[一二三四五六七八九十]+章　.+"),
     "十一秒": ("books/SSQ-11s-v2.txt", r"^[一二三四五六七八九十]+　.+"),
     "参考": ("reference/原书.txt", r"^第\d+章.*"),

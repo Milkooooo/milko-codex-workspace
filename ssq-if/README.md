@@ -8,8 +8,9 @@
 
 |要找什么|路径与用途|
 |---|---|
-|当前写到哪儿|[接续点](NOW.md)、[原卷双档文字](author/原卷双档.md)、[工作流 1.3](author/工作流.md)。01.0 继承原卷并接入动物园。|
-|动物园|[TXT](books/SSQ-zoo.txt)、[Word](books/SSQ-zoo.docx)、[EPUB](books/SSQ-zoo.epub)、[游客折页](books/SSQ-zoo-guide.html)、[卷二接续（剧透）](author/02/04-定稿接续.md)、[复跑与双档](author/02/)。|
+|当前写到哪儿|[接续点](NOW.md)、[原卷双档文字](author/原卷双档.md)、[工作流 1.3](author/工作流.md)。01.1 卷二四日扩写版。|
+|动物园四日版|[TXT](books/SSQ-zoo-r2.txt)、[Word](books/SSQ-zoo-r2.docx)、[EPUB](books/SSQ-zoo-r2.epub)、[游客折页](books/SSQ-zoo-r2-guide.html)、[卷二接续（剧透）](author/02-r2/04-定稿接续.md)、[复跑与双档](author/02-r2/)。|
+|动物园初版|[TXT](books/SSQ-zoo.txt)、[Word](books/SSQ-zoo.docx)、[EPUB](books/SSQ-zoo.epub)、[游客折页](books/SSQ-zoo-guide.html)、[卷二接续（剧透）](author/02/04-定稿接续.md)、[复跑与双档](author/02/)。|
 |整卷尺度、边界与复核|[Raw＋](guide/RawPlus.md)、[交付](guide/交付.md)、[计数](tools/count.py)。早期单篇比例只在各自原任务中成立。|
 |恐怖与连续性|[副本](guide/副本.md)、[强制自检](guide/副本自检.md)、[空间](guide/空间.md)、[空白卷档](templates/卷档.md)。在作者区独立设计和复审。|
 |说话、关系、日常|[人物与聊天](guide/人物与聊天.md)、[本体和借形者](guide/借形者.md)、[绑定和外貌](cast/速查.md)。含作者截图要点与最近关于米罗的讨论。|

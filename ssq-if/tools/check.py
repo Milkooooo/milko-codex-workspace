@@ -8,14 +8,24 @@ from read import ROOT,chapters
 from count import measure
 
 def test():
-    for book,size in [('动物园',16),('公寓',26),('十一秒',9),('参考',283)]:
+    for book,size in [('动物园',28),('动物园初版',16),('公寓',26),('十一秒',9),('参考',283)]:
         data=chapters(book)
         assert len(data)==size,(book,len(data))
-    zoo='\n\n'.join(s for ch in chapters('动物园') for s in ch[1:] if s and s not in ('＊','（本卷完）'))
+    zoo='\n\n'.join(s for ch in chapters('动物园初版') for s in ch[1:] if s and s not in ('＊','（本卷完）'))
     marked=(ROOT/'author/02/标注稿.txt').read_text()
     b,c,n=measure(marked,zoo)
     assert 5*b<=10*c<=6*b and n>0
     assert (ROOT/'author/02/02-台账.xlsx').exists()
+    current='\n\n'.join(s for ch in chapters('动物园') for s in ch[1:] if s and s not in ('＊','（本卷完）'))
+    rev=(ROOT/'author/02-r2/标注稿.txt').read_text()
+    assert current==(ROOT/'author/02-r2/纯正文.txt').read_text()
+    total,kept,blocks=measure(rev,current)
+    # 四日版按委托锁定原文，不要求占比。
+    assert total>b and (kept,blocks)==(c,n)
+    def segments(s):
+        return re.findall('⟦R⟧(.*?)⟦/R⟧',s,re.S)
+    assert segments(marked)==segments(rev)
+    assert (ROOT/'author/02-r2/02-台账.xlsx').exists()
     assert '我比他快' in '\n'.join(chapters('公寓')[9])
     assert '到齐啦！' in '\n'.join(chapters('公寓')[-1])
     assert len(list((ROOT/'cast/cards').glob('*.md')))==49
@@ -44,6 +54,6 @@ def test():
     for line in (ROOT/'sources.sha256').read_text().splitlines():
         digest,rel=line.split('  ',1)
         assert hashlib.sha256((ROOT/rel).read_bytes()).hexdigest()==digest,rel
-    print('核验通过　16 章动物园 · 26 章原卷 · 9 节独立样文 · 283 项参考 · 49 条卡 · 88 张预览 · 32 个外图链接 · 双档 · 标注计量 · 原件校验')
+    print('核验通过　28 章四日版 · 16 章初版 · 12 段逐字保留 · 26 章原卷 · 9 节独立样文 · 283 项参考 · 49 条卡 · 88 张预览 · 32 个外图链接 · 双档 · 标注计量 · 原件校验')
 if __name__=='__main__':
     test()
