@@ -13,7 +13,9 @@ import zlib
 
 from . import bot
 from .engine import ROLE_NAMES, ROLE_SETS, Engine
-from .generals import GENERALS, STANDARD
+from .cards import build_deck
+from .generals import EDITIONS, GENERALS, edition_pool, person
+from .rulebook import MODE_IDS, MODES
 from .views import build_view, visible_events
 
 FORMAT = 1
@@ -27,7 +29,7 @@ class SgsError(Exception):
 def rules_fingerprint():
     """影响结算的源码指纹。局中改了规则代码，旧存档可能接不上。"""
     h = hashlib.sha256()
-    for name in ("base.py", "cards.py", "engine.py", "generals.py"):
+    for name in ("base.py", "cards.py", "engine.py", "generals.py", "skills.py"):
         with open(os.path.join(HERE, name), "rb") as f:
             h.update(f.read().replace(b"\r\n", b"\n"))
     return h.hexdigest()[:16]
@@ -39,9 +41,22 @@ def check_config(cfg):
         raise SgsError("players 要是名字列表")
     if len(set(names)) != len(names):
         raise SgsError("玩家名字不能重复")
-    if cfg.get("mode", "identity") not in ("identity", "2v2"):
-        raise SgsError("mode 只能是 identity（身份局）或 2v2")
-    if cfg.get("mode") == "2v2":
+    if cfg.get("mode") in MODES:
+        cfg["mode"] = MODES[cfg["mode"]]["id"]
+    if cfg.setdefault("mode", "identity") not in MODE_IDS:
+        raise SgsError("mode 只能是 identity（身份局）、2v2 或 doudizhu（斗地主）")
+    if cfg["mode"] != "doudizhu" and cfg.get("landlord"):
+        raise SgsError("landlord 只有斗地主才用")
+    if cfg["mode"] == "identity" and cfg.get("share_hands"):
+        raise SgsError("身份局不能互看手牌")
+    if cfg["mode"] == "doudizhu":
+        if len(names) != 3:
+            raise SgsError("斗地主要正好三个人")
+        if cfg.get("roles") or cfg.get("fixed_roles") or cfg.get("teams"):
+            raise SgsError("斗地主不用写 roles / fixed_roles / teams，指定地主用 landlord")
+        if cfg.get("landlord") not in [None] + names:
+            raise SgsError("landlord 要是在场的人")
+    elif cfg["mode"] == "2v2":
         if len(names) != 4:
             raise SgsError("2v2 要正好四个人")
         t = cfg.get("teams")
@@ -63,30 +78,52 @@ def check_config(cfg):
         for i, r in enumerate(ROLE_NAMES):
             if sum(x == r for x in fixed.values()) > roles[i]:
                 raise SgsError("指定的%s太多了" % r)
-    pool = cfg.get("pool")
-    if pool == "standard":
-        cfg["pool"] = pool = list(STANDARD)
-    elif pool in (None, "all"):
-        cfg["pool"] = pool = list(GENERALS)
+    pool, edition = cfg.get("pool"), str(cfg.get("edition") or "").replace("版", "", 1) or None
+    if edition == "新":
+        edition = "新版"
+    if edition is None:
+        edition = {"standard": "标准", "all": "混战"}.get(pool if isinstance(pool, str) else "", "经典")
+    if edition not in EDITIONS:
+        raise SgsError("edition 只能是：%s" % "、".join(EDITIONS))
+    if not isinstance(pool, list):
+        if pool not in (None, "all", "standard"):
+            raise SgsError("pool 只能是 all、standard 或武将名单；选版本请用 edition")
+        pool = edition_pool({"standard": "标准", "all": "混战"}.get(pool, edition))
+    cfg["edition"], cfg["pool"] = edition, pool
+    cfg.setdefault("junzheng", EDITIONS[edition]["junzheng"])
+    cfg.setdefault("seat4_extra", EDITIONS[edition]["seat4"])
+    counts = cfg.get("card_counts") or {}
+    known = {c.name for c in build_deck(cfg["junzheng"])}
+    if any(k not in known or not isinstance(v, int) or not 0 <= v <= 60 for k, v in counts.items()):
+        raise SgsError("card_counts 写成 {牌名: 张数}，只能写这副牌里有的牌：%s" % "、".join(sorted(known)))
+    if len(build_deck(cfg["junzheng"], counts)) < len(names) * 8:
+        raise SgsError("牌太少了，至少要 %d 张" % (len(names) * 8))
+    if cfg.setdefault("pace", "ask") not in ("ask", "turn"):
+        raise SgsError("pace 只能是 ask（轮到你才停）或 turn（每个人的回合结束都停一下）")
+    cfg.setdefault("table_talk", True)
     gens = cfg.get("fixed_generals") or {}
     unknown = [g for g in list(pool) + list(gens.values()) if g not in GENERALS]
     if unknown:
         raise SgsError("还没有这些武将：%s" % "、".join(unknown))
-    if any(n not in names for n in gens) or len(set(gens.values())) != len(gens):
-        raise SgsError("fixed_generals 里有不在场的人，或武将重复")
+    if any(n not in names for n in gens) or len({person(g) for g in gens.values()}) != len(gens):
+        raise SgsError("fixed_generals 里有不在场的人，或武将重复（同一个人的两个版本也算重复）")
     if len(set(pool)) != len(pool):
         raise SgsError("pool 里有重复武将")
-    n = cfg.setdefault("choices", 3)
+    taken = {person(g) for g in gens.values()}
+    free = len({person(g) for g in pool} - taken)
+    need = len(names) - len(gens)
+    more = {"identity": lambda k: max(k, 5) - k, "doudizhu": lambda k: 2, "2v2": lambda k: 0}[cfg["mode"]]
+
+    def total(k):
+        return need if cfg.get("free_pick") else need * k + (more(k) if need else 0)
+    if "choices" not in cfg:            # 没写就给三个，不够分再往下减
+        cfg["choices"] = next((k for k in (3, 2) if total(k) <= free), 1)
+    n = cfg["choices"]
     if not isinstance(n, int) or n < 1:
         raise SgsError("choices 要是正整数")
-    free = len([g for g in pool if g not in gens.values()])
-    need = len(names) - len(gens)
-    if cfg.get("free_pick"):
-        want = need
-    else:
-        want = need * n + (max(n, 5) - n if cfg.get("mode") != "2v2" and need else 0)
+    want = total(n)
     if free < want:
-        raise SgsError("武将不够分：这样开局要 %d 名，池子里只有 %d 名。把 choices 调小，或用 pool=all" % (want, free))
+        raise SgsError("武将不够分：这样开局要 %d 名，池子里只有 %d 名。把 choices 调小，或换人多的版本" % (want, free))
     return cfg
 
 
@@ -103,6 +140,8 @@ class Session:
         self.me = None
         self.created = None
         self.seen = {}                  # 座位 -> 已经给他看过的战报条数
+        self.pondered = None            # 上次记盘算是哪个回合
+        self.rested = None              # 已经在哪一步停过了（每回合停一下的节奏）
 
     # ---------- 开局与重放 ----------
     @classmethod
@@ -133,6 +172,8 @@ class Session:
         for row in inputs:
             if "auto" in row:
                 self._auto(*row["auto"])
+            elif "say" in row:
+                self._say(*row["say"])
             else:
                 if self.req is None or self.req.seat != row["s"]:
                     raise SgsError("存档接不上：第 %d 步对不上。多半是局中改过规则代码" % (self.engine.step + 1))
@@ -160,7 +201,44 @@ class Session:
         self.engine.P(seat).auto = bool(on)
         self.inputs.append({"auto": [seat, bool(on)]})
 
+    def _say(self, seat, d):
+        self.engine.talk(self.engine.P(seat), d)
+        self.inputs.append({"say": [seat, d]})
+
     # ---------- 使用者操作 ----------
+    def stance(self, d, strict=True):
+        """整理一次公开表态，名字换成座位号。strict 为假时，提到已经阵亡的人就当没说。"""
+        if not isinstance(d, dict):
+            raise SgsError("发言要写成字典")
+        out = {}
+        if d.get("text"):
+            out["text"] = str(d["text"]).strip()[:200]
+        if d.get("claim"):
+            if d["claim"] not in ROLE_NAMES[1:]:
+                raise SgsError("claim（自称身份）只能是忠臣、反贼或内奸")
+            out["claim"] = d["claim"]
+        for k in ("doubt", "trust"):
+            who = d.get(k) or []
+            seats = sorted({self.seat_of(x) for x in (who if isinstance(who, list) else [who])})
+            gone = [s for s in seats if not self.engine.P(s).alive]
+            if gone and strict:
+                raise SgsError("不用对已经阵亡的人表态")
+            seats = [s for s in seats if s not in gone]
+            if seats:
+                out[k] = seats
+        if not out and not strict:
+            return None
+        if not out:
+            raise SgsError("发言是空的：写 text，或者 claim / doubt / trust 至少一样")
+        return out
+
+    def say(self, seat, d):
+        if self.finished():
+            raise SgsError("牌局已经结束了")
+        if not self.engine.P(seat).alive:
+            raise SgsError("%s 已经阵亡，不能再在牌桌上表态" % self.engine.P(seat).name)
+        self._say(seat, self.stance(d))
+
     def seat_of(self, who):
         for p in self.engine.players:
             if who == p.name or str(who) == str(p.seat):
@@ -178,6 +256,10 @@ class Session:
     def step(self):
         """对外的步号：手动回答过几次。不用内部步数，免得别人从跳号里看出有人被问过无懈可击。"""
         return sum(1 for r in self.inputs if r.get("m"))
+
+    def resting(self):
+        """正停在两个回合之间。"""
+        return self.req is not None and self.req.kind == "pause"
 
     def watching(self):
         """手动操作的人都阵亡了，只剩旁观。"""
@@ -201,7 +283,7 @@ class Session:
             out = brain(view)
         except Exception as e:
             raise SgsError("%s 的大脑出错了：%s: %s" % (name, type(e).__name__, e))
-        ans, notes = out if isinstance(out, tuple) and len(out) == 2 else (out, None)
+        ans, notes, words = (out + (None, None))[:3] if isinstance(out, tuple) else (out, None, None)
         if notes is not None:
             try:
                 text = json.dumps(notes, ensure_ascii=False)
@@ -213,25 +295,45 @@ class Session:
         ok, err = self.req.normalize(ans)
         if err:
             raise SgsError("%s 的大脑给了不合法的回答：%s" % (name, err))
-        return ok, notes
+        return ok, notes, self.stance(words, strict=False) if words else None
 
     def advance(self, to_end=False):
         """让程序托管的座位一直走到需要外面拿主意，或者牌局结束。真人阵亡后每次只走一个回合。"""
-        turn = self.engine.turn_no
-        while self.req is not None and not self.aborted and self.control[self.req.seat] == "bot":
+        turn, talk = self.engine.turn_no, self.cfg.get("table_talk", True)
+        while self.req is not None and not self.aborted:
+            if self.resting():
+                # 自己的回合直接开始；别人的回合之前停一下，再叫一次才往下走
+                if not to_end and self.rested != self.engine.step and self.control[self.req.seat] == "bot":
+                    self.rested = self.engine.step
+                    break
+                self._feed("ok", 0)
+                turn = self.engine.turn_no
+                continue
+            if self.control[self.req.seat] != "bot":
+                break
             if not to_end and self.engine.turn_no != turn and self.watching():
                 break
             seat = self.req.seat
             brain = self.brains.get(seat)
             # 大脑只拿得到这份拷贝：自己的视野和自己的提问单，碰不到牌局本身
             view = json.loads(json.dumps(self.view(seat), ensure_ascii=False))
-            notes = None
+            notes = words = None
             if brain:
-                ok, notes = self._think(seat, brain, view)
+                ok, notes, words = self._think(seat, brain, view)
             else:
-                ok, err = self.req.normalize(bot.decide(view, self.bot_rng, (self.cfg.get("styles") or {}).get(self.engine.P(seat).name)))
+                style = (self.cfg.get("styles") or {}).get(self.engine.P(seat).name)
+                ok, err = self.req.normalize(bot.decide(view, self.bot_rng, style))
                 if err:
                     ok = bot.any_legal(self.req, self.bot_rng)
+                if talk and self.req.kind == "play":
+                    if self.pondered != self.engine.turn_no:        # 每个回合记一次盘算，复盘时能看到他当时怎么想
+                        self.pondered = self.engine.turn_no
+                        notes = {"想法": bot.thought(view, style)}
+                    if ok["choice"] == "end":
+                        words = bot.speak(view, self.bot_rng, style)
+            # 只有自己出牌阶段说的话才算数：在响应环节开口，等于告诉大家他刚被问过
+            if words and talk and self.req.kind == "play":
+                self._say(seat, words)
             self._feed(ok, 0, notes)
 
     def set_control(self, seat, mode):
@@ -331,6 +433,7 @@ class Session:
         s.need_brains = body["brains"]
         s.seen = {int(k): v for k, v in body["seen"].items()}
         s.restart(body["inputs"])
+        s.rested = s.engine.step if s.resting() else None
         if s.state_hash() != body["hash"]:
             raise SgsError("存档重放后的局面对不上。" + (
                 "规则代码在开局后被改过，请换回原来的版本再读" if body["rules"] != rules_fingerprint() else "存档可能损坏"))
@@ -350,7 +453,44 @@ class Session:
                             for p in g.players],
                 "events": [{"n": e["n"], "step": e["step"], "type": e["type"], "text": e["full"]} for e in g.events],
                 "thoughts": self.thoughts,
-                "decisions": [{"seat": r["s"], "answer": r["a"], "manual": bool(r.get("m"))} for r in self.inputs if "auto" not in r]}
+                "decisions": [{"seat": r["s"], "answer": r["a"], "manual": bool(r.get("m"))} for r in self.inputs if "s" in r]}
+
+
+def memories(session):
+    """把一局打完的牌整理成每个人自己的经历：{名字: 一条记录}。
+
+    只写这个人在桌上本来就会知道的事：散场时大家都翻了身份，加上当时公开的行为和表态。暗牌一概不写。
+    """
+    g = session.engine
+    if g.over is None:
+        raise SgsError("牌局没有正常打完，不能记进经历。作废的局不算")
+    lord = next((p.seat for p in g.players if p.role in ("主公", "地主")), None)
+    seen = {}
+    for p in g.players:
+        mine = [a for a in g.watch.acts if a["from"] == p.seat]
+        first = next((a["round"] for a in mine if a["h"] and a["to"] == lord), None)
+        claims = sorted({a["claim"] for a in mine if a.get("claim")})
+        help_lord = round(sum(a["k"] for a in mine if a["to"] == lord), 1)
+        seen[p.name] = {"role": p.role, "general": p.general, "alive": p.alive, "won": p.name in g.over["winners"]}
+        if g.mode == "identity":
+            seen[p.name].update(claims=claims, first_hit_lord=first, helped_lord=help_lord,
+                                faked=p.role == "反贼" and (("忠臣" in claims) or first is None or first >= 3))
+    return {p.name: {"game_id": session.game_id, "date": (session.created or "")[:10], "mode": g.mode, "result": g.over["reason"],
+                     "me": seen[p.name], "others": {n: x for n, x in seen.items() if n != p.name}} for p in g.players}
+
+
+def digest(games):
+    """把一个人的多局经历压成他对每个老牌友的印象。"""
+    out = {}
+    for one in games:
+        if one.get("mode") != "identity":
+            continue
+        for n, x in one["others"].items():
+            row = out.setdefault(n, {"局数": 0, "忠臣": 0, "反贼": 0, "内奸": 0, "主公": 0, "装忠": 0})
+            row["局数"] += 1
+            row[x["role"]] = row.get(x["role"], 0) + 1
+            row["装忠"] += bool(x.get("faked"))
+    return out
 
 
 def _mask(data, nonce):
@@ -362,4 +502,4 @@ def _mask(data, nonce):
     return bytes(a ^ b for a, b in zip(data, out))
 
 
-__all__ = ["Session", "SgsError", "rules_fingerprint"]
+__all__ = ["Session", "SgsError", "digest", "memories", "rules_fingerprint"]

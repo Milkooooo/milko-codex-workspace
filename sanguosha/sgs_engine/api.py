@@ -1,16 +1,19 @@
 """统一接口：一条命令一个字典，返回一个字典。命令行和逐行 JSON 都走这里。"""
 import importlib.util
+import json
 import os
+import re
 
-from . import render
+from . import bot, render, rulebook
 from .cards import CARD_TEXT, build_deck
-from .generals import GENERALS, SKILL_TEXT, general_info
-from .session import Session, SgsError, rules_fingerprint
+from .generals import EDITIONS, GENERALS, SKILL_TEXT, general_info, short
+from .session import Session, SgsError, digest, memories, rules_fingerprint
 from .views import visible_events
 
-VERSION = "1.0.0"
+VERSION = "2.0.0"
 CONFIG_KEYS = ("players", "mode", "teams", "roles", "fixed_roles", "fixed_generals", "pool", "choices", "free_pick", "random_seats",
-               "seed", "manual", "auto", "junzheng", "balance_2v2", "styles")
+               "seed", "manual", "auto", "junzheng", "balance_2v2", "styles", "edition", "landlord", "share_hands",
+               "seat4_extra", "card_counts", "pace", "table_talk")
 
 
 def packet(s, seat, notice=None, last=None):
@@ -23,6 +26,9 @@ def packet(s, seat, notice=None, last=None):
            "view": v, "your_turn": bool(v["pending"]), "finished": s.finished()}
     if not notice and s.watching():
         notice = "手动操作的人都已阵亡，进入旁观。用 run 看下一个回合，加 to_end 直接看到结局"
+    elif not notice and not s.finished() and s.resting():
+        notice = "%s，停一下，可以聊天、表态（say）。用 run 接着往下走，下一个是 %s" % (
+            "这个回合结束了" if s.engine.turn_no else "武将都亮出来了", s.engine.P(s.req.seat).name)
     if notice:
         out["notice"] = notice
     return out
@@ -75,6 +81,8 @@ def c_new(cmd):
     me = cmd.get("me")
     if me and me not in cfg.get("manual", []):
         cfg["manual"] = [me] + list(cfg.get("manual", []))
+    if cmd.get("archive"):
+        cfg["experience"] = {n: digest(_past(cmd["archive"], n)["games"]) for n in cfg.get("players") or []}
     s = Session.create(cfg)
     _brains(s, cmd)
     s.advance()
@@ -129,6 +137,66 @@ def c_run(cmd):
     out = packet(s, _seat(s, cmd))
     s.save()
     return out
+
+
+def c_say(cmd):
+    """公开发言或表态。所有人都听得见，托管会按自己的性格决定信不信。"""
+    s = Session.load(_need_file(cmd))
+    seat = _seat(s, cmd)
+    if not seat:
+        raise SgsError("旁观者不能发言")
+    if s.control[seat] != "manual":
+        raise SgsError("%s 由程序托管，公开表态由它自己的大脑决定，不能替它说" % s.engine.P(seat).name)
+    s.say(seat, {k: cmd[k] for k in ("text", "claim", "doubt", "trust") if k in cmd})
+    out = packet(s, seat)
+    s.save()
+    return out
+
+
+def c_guess(cmd):
+    """站在某个手动座位的角度，按公开信息推一遍身份。只用他自己看得到的东西。"""
+    s = Session.load(_need_file(cmd))
+    seat = _seat(s, cmd)
+    if not seat or s.control[seat] != "manual":
+        raise SgsError("只能替由外面回答的座位推身份")
+    if s.engine.mode != "identity":
+        raise SgsError("这个玩法身份是公开的，不用猜")
+    v = s.view(seat)
+    v["events"] = visible_events(s.engine, seat)
+    rows = bot.guess(v)
+    return {"ok": True, "guess": rows, "text": render.guess(rows, s.engine.P(seat).name)}
+
+
+def _past(folder, name):
+    """读某个人自己的经历档案，没有就从空白开始。"""
+    path = os.path.join(folder, re.sub(r'[\\/:*?"<>|\s]', "_", name) + ".json")
+    if not os.path.isfile(path):
+        return {"path": path, "name": name, "games": []}
+    try:
+        with open(path, encoding="utf-8") as f:
+            doc = json.load(f)
+        digest(doc["games"])
+    except (ValueError, KeyError, TypeError, AttributeError):
+        raise SgsError("经历档案读不了，不是这个程序写的或者损坏了：%s" % path)
+    return {"path": path, "name": name, "games": doc["games"]}
+
+
+def c_archive(cmd):
+    """打完一局，给在场每个人各记一份经历。每人一个文件，只写他本人知道的事。"""
+    s = Session.load(_need_file(cmd))
+    folder = cmd.get("archive")
+    if not folder:
+        raise SgsError("要写 archive：放经历档案的文件夹")
+    rows, n = memories(s), 0
+    os.makedirs(folder, exist_ok=True)
+    for name, row in rows.items():
+        past = _past(folder, name)
+        if any(x["game_id"] == s.game_id for x in past["games"]):
+            continue
+        with open(past["path"], "w", encoding="utf-8") as f:
+            json.dump({"name": name, "games": past["games"] + [row]}, f, ensure_ascii=False, indent=1)
+        n += 1
+    return {"ok": True, "written": n, "text": "这局记进了 %d 个人的经历档案（%s）%s" % (n, folder, "" if n else "，之前已经记过了")}
 
 
 def c_pending(cmd):
@@ -186,24 +254,50 @@ def c_check(cmd):
     return {"ok": True, "match": same, "text": "第 %d 步校验码%s" % (step, "对得上，是程序给出的" if same else "对不上，那一步不是这局程序给出的")}
 
 
+def _general_text(name):
+    g = general_info(name)
+    out = ["%s（%s，%s，%d 血%s，%s）" % (name, g["kingdom"], g["gender"], g["hp"], "，可当主公" if g["lord"] else "", g["pack"])]
+    out += ["〔%s〕%s" % (short(x["name"]), x["text"]) for x in g["skills"]]
+    out += ["　途中会得到〔%s〕%s" % (short(x["name"]), x["text"]) for x in g["later"]]
+    return "\n".join(out)
+
+
 def c_rules(cmd):
     name = cmd.get("name")
+    if name in ("版本", "模式", "玩法"):
+        return {"ok": True, "text": rulebook.overview()}
+    if name in ("桌规", "争议"):
+        return {"ok": True, "text": rulebook.DISPUTES}
+    if name in ("来源", "出处"):
+        return {"ok": True, "text": rulebook.SOURCES}
+    if name in rulebook.MODES or name in rulebook.MODE_IDS:
+        return {"ok": True, "text": rulebook.mode_text(rulebook.MODE_IDS.get(name, name))}
+    if name in EDITIONS or (name or "").endswith("版") and name[:-1] in EDITIONS:
+        return {"ok": True, "text": rulebook.edition_text(name if name in EDITIONS else name[:-1])}
     if name in GENERALS:
-        g = general_info(name)
-        text = "%s（%s，%s，%d 血）\n%s" % (name, g["kingdom"], g["gender"], g["hp"],
-                                       "\n".join("〔%s〕%s" % (x["name"], x["text"]) for x in g["skills"]))
-        return {"ok": True, "general": g, "text": text}
-    if name in CARD_TEXT or name in SKILL_TEXT:
-        return {"ok": True, "text": "%s：%s" % (name, CARD_TEXT.get(name) or SKILL_TEXT[name])}
+        text = _general_text(name)
+        others = [g for g in rulebook.versions_of(name) if g != name]
+        if others:
+            text += "\n同一个人的其他版本：" + "、".join(others)
+        return {"ok": True, "general": general_info(name), "text": text}
+    if name in CARD_TEXT:
+        return {"ok": True, "text": "%s：%s" % (name, CARD_TEXT[name])}
+    found = [k for k in SKILL_TEXT if name in (k, short(k))]
+    if found:
+        own = {k: [g for g, row in GENERALS.items() if k in row[3]] for k in found}
+        return {"ok": True, "text": "\n".join("〔%s〕%s%s" % (short(k), "（%s）" % "、".join(own[k]) if own[k] else "", SKILL_TEXT[k]) for k in found)}
     if name:
-        raise SgsError("没有叫“%s”的武将、技能或牌" % name)
+        raise SgsError("没有叫“%s”的武将、技能、牌、版本或玩法" % name)
     return {"ok": True, "version": VERSION, "rules": rules_fingerprint(), "deck": len(build_deck()),
+            "editions": {k: {"text": v["text"], "generals": rulebook.edition_pool(k)} for k, v in EDITIONS.items()},
+            "modes": {v["id"]: rulebook.mode_text(k) for k, v in rulebook.MODES.items()},
             "generals": [general_info(g) for g in GENERALS],
-            "text": "程序版本 %s，牌堆 %d 张，武将 %d 名：%s" % (VERSION, len(build_deck()), len(GENERALS), "、".join(GENERALS))}
+            "text": "程序版本 %s，武将 %d 名。\n\n%s\n\n查具体内容：rules 界孙尚香 / rules 结姻 / rules 桃 / rules 新版 / rules 斗地主 / rules 桌规 / rules 来源" % (
+                VERSION, len(GENERALS), rulebook.overview())}
 
 
 COMMANDS = {"new": c_new, "view": c_view, "act": c_act, "run": c_run, "pending": c_pending, "control": c_control, "undo": c_undo,
-            "abort": c_abort, "replay": c_replay, "check": c_check, "rules": c_rules}
+            "abort": c_abort, "replay": c_replay, "check": c_check, "rules": c_rules, "say": c_say, "guess": c_guess, "archive": c_archive}
 
 
 def handle(cmd):

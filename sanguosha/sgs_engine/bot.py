@@ -1,9 +1,21 @@
 """托管大脑：只吃“某个座位的视野 + 这一步的提问单”，给出一个回答。
 
-它不认识任何具体人物，也没有预设人设。可以用三个 0 到 1 的旋钮微调：
-激进（越高越爱主动动手）、留牌（越高越舍不得交牌）、随性（越高越不按最优来）。
+它不认识任何具体人物，也没有预设人设。每个座位可以用几个 0 到 1 的旋钮微调（见 STYLE）。
+身份推理在 reason.py，这里负责把“我觉得谁是什么”变成打法：反贼可以强攻也可以潜伏装忠，内奸会控场，忠臣有明有暗。
 """
-from .cards import DELAYED, SHA, WEAPONS
+from .cards import DELAYED, SHA, WEAPONS, slot_of
+from .generals import short
+from .reason import ROLES, infer, lean, steady, weigh
+
+STYLE = {
+    "激进": 0.5,    # 越高越爱主动动手
+    "留牌": 0.5,    # 越高越舍不得交牌
+    "随性": 0.3,    # 越高越不按最优来
+    "推理": 0.6,    # 越高越会算身份名额、看得出潜台词；0.35 以下只看表面
+    "多疑": 0.4,    # 越高越不信示好和口头表态
+    "记仇": 0.3,    # 越高越容易把私怨带进判断
+    "伪装": 0.5,    # 越高越爱藏身份、演另一边的人
+}
 
 KEEP = {"桃": 9, "无懈可击": 6.5, "闪": 6, "酒": 5, "无中生有": 8, "顺手牵羊": 6, "过河拆桥": 5.5, "乐不思蜀": 6.5,
         "兵粮寸断": 5.5, "南蛮入侵": 5, "万箭齐发": 5.5, "决斗": 4.5, "火杀": 4.4, "雷杀": 4.3, "杀": 4.2, "桃园结义": 3,
@@ -12,88 +24,134 @@ GEAR = {"诸葛连弩": 5, "青釭剑": 6, "麒麟弓": 5, "贯石斧": 6, "寒�
         "方天画戟": 4.5, "朱雀羽扇": 5, "雌雄双股剑": 5, "八卦阵": 8, "仁王盾": 8, "白银狮子": 5, "藤甲": 5.5}
 
 
+def full_style(style):
+    out = dict(STYLE)
+    for k, v in (style or {}).items():
+        if k in out:
+            out[k] = max(0.0, min(1.0, float(v)))
+    return out
+
+
 class Mind:
     def __init__(self, view, rng, style):
         self.v, self.rng = view, rng
-        style = style or {}
-        self.bold = float(style.get("激进", 0.5))
-        self.save = float(style.get("留牌", 0.5))
-        self.noise = float(style.get("随性", 0.3))
+        self.style = st = full_style(style)
+        self.bold, self.save, self.noise = st["激进"], st["留牌"], st["随性"]
         self.me = view["me"]
         self.seat = self.me["seat"]
         self.pl = {p["seat"]: p for p in view["players"]}
         self.my = self.pl[self.seat]
+        self.sk = {short(x) for x in self.my["skills"]}
         self.hand = {c["id"]: c for c in self.me["hand"]}
         self.cards = dict(self.hand)
         for c in self.my["equips"].values():
             self.cards[c["id"]] = c
         self.turn = view["turn_seat"] == self.seat
+        self.lord = next((s for s, p in self.pl.items() if p["role"] == "主公"), None)
+        self.plan, self.hiding, self.read = "", False, {}
         self.att = self.attitudes()
 
     # ---------- 看人 ----------
     def attitudes(self):
         """对每个活人的态度：1 是自己人，-1 是敌人，0 是不知道。只根据公开行为推断。"""
         v, role = self.v, self.me["role"]
-        out = {}
-        if v["mode"] == "2v2":
-            for s, p in self.pl.items():
-                out[s] = 1.0 if p["role"] == role else -1.0
-            return out
-        lord = next((s for s, p in self.pl.items() if p["role"] == "主公"), None)
-        loyal = {s: 0.0 for s in self.pl}
-        for s, p in self.pl.items():
-            if p["role"] in ("主公", "忠臣"):
-                loyal[s] = 3.0
-            elif p["role"] == "反贼":
-                loyal[s] = -3.0
-        fixed = {s for s, p in self.pl.items() if p["role"] and s != self.seat}
-        for r in v["ledger"]:
-            if r["to"] == lord and r["from"] not in fixed:
-                loyal[r["from"]] += r["friendly"] * 0.7 - r["hostile"] * 0.8
-        first = dict(loyal)
-        for r in v["ledger"]:
-            a, b = r["from"], r["to"]
-            if b == lord or a in fixed or a == self.seat or b == self.seat and role != "忠臣":
-                continue
-            w = max(-1.0, min(1.0, first[b] / 2.0)) if b in fixed or abs(first[b]) > 0.5 else 0.0
-            loyal[a] += (r["friendly"] - r["hostile"]) * 0.35 * w
+        if v["mode"] != "identity":
+            return {s: 1.0 if p["role"] == role else -1.0 for s, p in self.pl.items()}
+        self.read = infer(v, self.style)
+        self.scheme()
         left = v["role_left"]
-        bad = left["反贼"] + left["内奸"] * 0.5
-        good = max(0, left["忠臣"])
-        tilt = -0.25 * (bad - good) / max(1.0, bad + good)
+        pool = {r: left[r] - (r == role) for r in ROLES}
+        n = max(1, sum(pool.values()))
+        prior = {r: pool[r] / n for r in ROLES}
+        base = self.lean_to(role, prior, left)
+        care = min(1.0, 0.18 + 0.1 * v["round"] + 0.3 * (self.bold - 0.5))     # 没证据时，前几轮先别急着下手
+        out = {self.seat: 1.0}
         for s, p in self.pl.items():
             if s == self.seat or not p["alive"]:
                 continue
-            x = max(-1.0, min(1.0, loyal[s] / 2.0))
-            if role in ("主公", "忠臣"):
-                out[s] = 1.0 if s == lord else (x if abs(x) > 0.15 else tilt)
-                if left["反贼"] + left["内奸"] >= len([q for q in self.pl.values() if q["alive"]]) - 1 - (role == "忠臣"):
-                    out[s] = 1.0 if s == lord else -1.0     # 忠臣已经死光，剩下都是敌人
-            elif role == "反贼":
-                out[s] = -1.0 if s == lord else (-x if abs(x) > 0.15 else 0.2)
-            else:
-                out[s] = self.spy(s, lord, x, left)
-        for r in v["ledger"]:       # 别人怎么对我，也会记着
-            if r["to"] == self.seat and r["from"] in out and self.pl[r["from"]]["role"] is None:
-                out[r["from"]] = max(-1.0, min(1.0, out[r["from"]] - 0.12 * r["hostile"] + 0.12 * r["friendly"]))
-        out[self.seat] = 1.0
+            x = self.lean_to(role, self.read[s], left)
+            if not p["role"]:
+                x = base * care + (x - base) * 1.15
+                x += self.grudge(s)
+            if role in ("主公", "忠臣") and p["hp"] <= 1 and self.read[s].get("忠臣", 0) > 0.35 and not p["role"]:
+                x = max(x, -0.1)            # 可能误杀忠臣，收手
+            out[s] = max(-1.0, min(1.0, x))
+        if self.hiding:
+            self.disguise(out, prior)
         return out
 
-    def spy(self, s, lord, x, left):
-        """内奸：先帮弱势一边维持平衡，最后单挑主公。"""
-        alive = [p for p in self.pl.values() if p["alive"]]
-        if len(alive) == 2:
-            return -1.0
+    def lean_to(self, role, odds, left):
+        """某人是各身份的概率为 odds 时，从我的身份出发该怎么看他。"""
+        good, bad, spy = odds.get("忠臣", 0) + odds.get("主公", 0), odds.get("反贼", 0), odds.get("内奸", 0)
+        if role in ("主公", "忠臣"):
+            return good - bad - (0.5 if left["反贼"] else 1.0) * spy
+        if role == "反贼":
+            return bad - good - 0.3 * spy
+        alive = sum(p["alive"] for p in self.pl.values())
         rebels, loyal = left["反贼"], left["忠臣"]
-        if s == lord:
-            return 0.8 if rebels else 0.35
-        if rebels == 0:
+        weak = self.pl[self.lord]["hp"] <= 2
+        if alive == 2:
+            return -1.0
+        if odds.get("主公"):
+            return 0.75 if rebels else 0.35
+        if not rebels:
             return -0.8
-        lean = 1.0 if rebels > loyal + 1 else (0.4 if rebels >= loyal else -0.6)
-        return x * lean if abs(x) > 0.15 else -0.05
+        tilt = max(-0.8, min(1.0, 0.5 * (rebels - loyal - 1) + 0.35 + 0.4 * weak))     # 哪边弱就帮哪边
+        return tilt * (good - bad) - 0.25 * spy
+
+    def grudge(self, s):
+        net = sum(r["friendly"] - r["hostile"] for r in self.v["ledger"] if r["from"] == s and r["to"] == self.seat)
+        return max(-0.4, min(0.4, 0.3 * self.style["记仇"] * net))
+
+    def scheme(self):
+        """这一局的打法。同一局里不会变来变去，只会因为局势到了而收网。"""
+        role, hide, v = self.me["role"], self.style["伪装"], self.v
+        u = steady("打法", self.me["name"], role, sorted((p["name"], p["general"] or "") for p in self.pl.values()))
+        lord, left = self.pl.get(self.lord), v["role_left"]
+        if role == "反贼" and lord:
+            total = v["role_total"]
+            near = self.seat in (2, 3)
+            if u >= 0.1 + 0.7 * hide - 0.25 * lean(self.my["general"]) - 0.3 * (self.bold - 0.5) + 0.15 * near:
+                self.plan = "强攻主公"
+                return
+            face = (v.get("public_read") or {}).get(str(self.seat), {}).get("反贼", 0)
+            start = total["反贼"] / max(1, len(self.pl) - 1)
+            blown = face > start + 0.22
+            ripe = (lord["hp"] <= 2 or lord["hp"] <= 3 and lord["hand_count"] <= 1 or v["round"] >= 3 + round(2 * hide)
+                    or left["反贼"] <= max(1, total["反贼"] - 2))
+            self.hiding = not blown and not ripe
+            self.plan = "潜伏装忠，先不碰主公" if self.hiding else "身份藏不住了，翻脸" if blown else "时机到了，收网"
+        elif role == "内奸":
+            if left["反贼"] == 0:
+                self.plan = "清掉忠臣，留主公单挑"
+            else:
+                self.plan = "装忠臣，压着强的一边" if u > 0.4 else "少出头，两边都别倒太快"
+        elif role == "忠臣":
+            self.plan = "明着护主" if u > 0.2 + 0.5 * hide else "先看清楚再站队"
+        else:
+            self.plan = "先稳住，看谁跳出来"
+
+    def disguise(self, out, prior):
+        """潜伏的反贼：不碰主公，不护同伙，专挑大家已经觉得像反贼、其实不是的人打。"""
+        face = self.v.get("public_read") or {}
+        for s in out:
+            if s == self.seat:
+                continue
+            if s == self.lord:
+                out[s] = -0.05
+            elif self.pl[s]["role"]:
+                continue
+            elif out[s] > 0:
+                out[s] *= 0.6
+            elif face.get(str(s), {}).get("反贼", 0) > prior["反贼"] + 0.15 and self.read[s].get("反贼", 0) < 0.45:
+                out[s] = min(out[s], -0.55)
+            else:
+                out[s] *= 0.7
 
     def foe(self, s, margin=None):
-        margin = 0.35 - 0.3 * self.bold if margin is None else margin
+        if margin is None:
+            margin = 0.35 - 0.3 * self.bold
+            margin += 0.1 * (self.plan in ("先看清楚再站队", "少出头，两边都别倒太快"))
         return s != self.seat and self.att.get(s, 0) < -margin
 
     def friend(self, s):
@@ -102,7 +160,7 @@ class Mind:
     def worth(self, s):
         """打这个人的价值。"""
         p = self.pl[s]
-        w = -self.att.get(s, 0) * 4
+        w = -self.att.get(s, 0) * 4 + 0.8 * (self.me["role"] == "反贼" and s == self.lord and not self.hiding)
         if p["hp"] <= 1:
             w += 1.6 * (w > 0)
         elif p["hp"] == 2:
@@ -116,10 +174,12 @@ class Mind:
         """这张牌留在手里的价值。"""
         c = self.cards[cid]
         n = c["name"]
-        if n in GEAR or c["kind"] == "装备":
+        if cid in self.hand and "乡害" in self.sk and c["kind"] == "装备":
+            n = "酒"
+        elif n in GEAR or c["kind"] == "装备":
             in_use = any(x["id"] == cid for x in self.my["equips"].values())
             base = GEAR.get(n, 4) + (1.5 if in_use else -1.5)
-            if "枭姬" in self.my["skills"] and in_use:
+            if "枭姬" in self.sk and in_use:
                 base = 1
             if n == "白银狮子" and in_use and self.my["hp"] < self.my["max_hp"]:
                 base = 0.5
@@ -176,15 +236,16 @@ PASS = {"choice": "pass"}
 
 def general(m, req):
     def score(o):
-        skills = o["label"].split("·")[1].split("/")
+        name, skills = o["id"][8:], o["label"].split("·")[1].split("/")
         s = m.rng.random() * 3
         role = m.me["role"]
         if role == "主公":
             s += 1.5 * any(x in ("护驾", "激将", "救援", "颂威", "血裔") for x in skills)
         if role in ("忠臣", "主公"):
-            s += any(x in ("急救", "青囊", "仁德", "结姻", "遗计", "节命") for x in skills)
+            s += any(x in ("急救", "青囊", "仁德", "结姻", "遗计", "节命") for x in skills) - 0.6 * lean(name)
         if role == "反贼":
             s += any(x in ("咆哮", "铁骑", "无双", "突袭", "苦肉", "离间", "烈弓", "强袭") for x in skills)
+            s += 0.6 * lean(name) * (1.6 - 1.4 * m.style["伪装"])       # 会演的反贼不挑一看就是反贼的武将
         return s
     return {"choice": max(req["options"], key=score)["id"]}
 
@@ -196,6 +257,8 @@ def use_any(m, req):
         if o["id"].startswith("card:"):
             c = m.keep(int(o["id"][5:]))
             a = {"choice": o["id"]}
+        elif o["id"] == "醇醪":              # 用的是武将牌上的“醇”，不花手牌
+            c, a = 1.0, {"choice": o["id"], "cards": o["cards"]["from"][:1]}
         elif "cards" in o and o["id"] not in ("ok",):
             ids = o["cards"]["from"]
             if req["context"].get("card") == "借刀杀人":     # 拿自己的装备当杀可能就够不着人了
@@ -225,8 +288,8 @@ def respond(m, req):
         if _opt(req, "八卦阵"):
             return {"choice": "八卦阵"}
         ways, cost = use_any(m, req)
-        n_dodge = m.count(("闪",)) + (m.count(SHA) if "龙胆" in m.my["skills"] else 0)
-        if ways and c.get("left", 1) > n_dodge and "倾国" not in m.my["skills"]:
+        n_dodge = m.count(("闪",)) + (m.count(SHA) if "龙胆" in m.sk else 0)
+        if ways and c.get("left", 1) > n_dodge and "倾国" not in m.sk:
             ways = None                      # 无双要两张，凑不齐就不白费
         if ways and not (m.my["hp"] >= 4 and cost > 7 and m.save > 0.7):
             return ways
@@ -240,8 +303,11 @@ def respond(m, req):
         return ways if ways and not m.friend(c["target"]) and "诸葛连弩" == m.my["equips"].get("武器", {}).get("name") else PASS
     if c.get("skill") == "青龙偃月刀":
         return ways if ways and m.foe(c["target"], 0.0) else PASS
-    if c.get("card") == "决斗" and src and m.friend(src) and m.my["hp"] > 2 and m.pl[src]["hp"] <= 2:
-        return PASS
+    if c.get("card") == "决斗" and src and m.v["mode"] == "identity":
+        # 跟自己人（或者正在装自己人）打起来，血够就认输：硬拼等于告诉全桌我不怕伤他
+        polite = src == m.lord and (m.hiding or m.me["role"] == "内奸") and m.my["hp"] > 2
+        if polite or m.friend(src) and (m.my["hp"] > 2 or m.my["hp"] == 2 and m.pl[src]["hp"] <= 1):
+            return PASS
     if ways and not (m.my["hp"] >= 4 and cost > 7):
         return ways
     if _opt(req, "激将"):
@@ -269,11 +335,15 @@ def wuxie(m, req):
             score = need
             if trick in ("南蛮入侵", "万箭齐发", "决斗"):
                 has = m.count(SHA if trick != "万箭齐发" else ("闪",))
-                score = 2 if has and trick != "决斗" else need + (4 if m.my["hp"] <= 1 else 1)
+                score = 2 if has and trick != "决斗" else need + {1: 4, 2: 1.5}.get(m.my["hp"], -1.5)
         elif m.friend(tgt):
             score = need * m.att[tgt] - 1 + (4 if p["hp"] <= 1 and trick in ("决斗", "南蛮入侵", "万箭齐发", "火攻") else 0)
             if trick in ("过河拆桥", "顺手牵羊") and p["judge_zone"] and src and m.friend(src):
                 score = 0
+            if tgt == m.lord and p["hp"] <= 2 and m.me["role"] in ("忠臣", "内奸") and trick in ("决斗", "南蛮入侵", "万箭齐发", "火攻"):
+                score += 2
+            if m.hiding and p["hp"] > 1:
+                score -= 2                  # 潜伏时少替同伙出头
         else:
             return PASS
         if src and src != tgt and m.friend(src) and m.att[src] > 0.8 and not mine:
@@ -295,15 +365,15 @@ def save(m, req):
     if tgt == m.seat:
         return ways
     p, role = m.pl[tgt], m.me["role"]
-    if m.v["mode"] != "2v2" and p["role"] == "主公":
+    if m.v["mode"] == "identity" and p["role"] == "主公":
         if role == "忠臣":
             return ways
         if role == "内奸" and sum(q["alive"] for q in m.pl.values()) > 2:
             return ways
         return PASS
-    if role == "内奸" and m.v["role_left"]["反贼"] == 0:
+    if m.v["mode"] == "identity" and role == "内奸" and m.v["role_left"]["反贼"] == 0:
         return PASS
-    enough = need <= m.count(("桃",)) + (2 if "急救" in m.my["skills"] else 0)
+    enough = need <= m.count(("桃",)) + (2 if "急救" in m.sk else 0)
     if m.att.get(tgt, 0) > 0.55 - 0.1 * (1 - m.save) and enough and m.my["hp"] >= 2:
         return ways
     return PASS
@@ -313,8 +383,30 @@ def yesno(m, req):
     c, s = req["context"], req["context"]["skill"]
     yes = {"choice": "yes"}
     if s in ("刚烈", "雌雄双股剑", "铁骑", "烈弓", "奸雄", "遗计", "洛神", "涅槃", "行殇", "朱雀羽扇", "英姿", "闭月", "集智",
-             "连营", "枭姬", "天妒", "克己"):
+             "连营", "枭姬", "天妒", "克己", "涯角", "洛神·界", "闭月·界", "博图", "连营·谋", "忘隙", "忘隙·界", "连诛", "奸雄·界", "遗计·界",
+             "铁骑·界"):
         return yes
+    if s == "集智·界":
+        return yes if c.get("step") != 2 or _over(m) > 0 and m.keep(c["card"]) < 6 else PASS
+    if s == "义绝":
+        return yes if c.get("step") != 2 or m.friend(c["target"]) else PASS
+    if s == "刚烈·界":
+        return PASS if m.friend(c["target"]) else yes
+    if s in ("急援", "法恩"):
+        return yes if m.friend(c["target"]) else PASS
+    if s == "兴衰":
+        return yes if not c.get("helper") or m.friend(c["helper"]) and m.my["hp"] >= 2 else PASS
+    if s == "裸衣·界":
+        return yes if c["gain"] >= 2 or c["gain"] and m.count(SHA + ("决斗",)) else PASS
+    if s == "奋励":
+        busy = m.count(SHA) and foes_near(m) or m.count(("桃", "无中生有", "顺手牵羊", "过河拆桥"))
+        return yes if c["phase"] == "弃牌" or c["phase"] == "出牌" and not busy or c["phase"] == "摸牌" and len(m.hand) >= 5 else PASS
+    if s == "疠火":
+        t = m.pl[c["target"]]
+        return yes if t["equips"].get("防具", {}).get("name") == "藤甲" or t["chained"] and not m.my["chained"] else PASS
+    if s == "谦逊·界":
+        safe = c["trick"] in ("顺手牵羊", "过河拆桥", "火攻", "乐不思蜀") or c["trick"] == "决斗" and not m.count(SHA)
+        return yes if safe else PASS
     if s == "颂威":
         return yes if m.friend(c["target"]) else PASS
     if s == "寒冰剑":
@@ -332,6 +424,32 @@ def target(m, req):
     s, seats = c["skill"], o["targets"]["from"]
     foes = sorted((x for x in seats if m.foe(x, 0.15)), key=m.worth, reverse=True)
     pals = sorted((x for x in seats if m.friend(x)), key=lambda x: -m.att[x])
+    if s == "明伐":
+        return {"choice": "ok", "targets": foes[:1]} if foes and c["rank"] >= 8 else PASS
+    if s == "奋威":
+        harm = c["trick"] in HARMFUL
+        t = [x for x in seats if (m.friend(x) if harm else m.foe(x, 0.3))]
+        good = len(t) >= 2 and not (harm and c["source"] == m.seat) or harm and any(m.pl[x]["hp"] <= 1 for x in t)
+        return {"choice": "ok", "targets": t[:o["targets"]["max"]]} if t and good else PASS
+    if s == "利驭":
+        return {"choice": "ok", "targets": [max(seats, key=m.worth)]}
+    if s == "合援":
+        t = pals if c["tone"] == "好" else foes
+        a = {"choice": "ok", "targets": t[:1]}
+        if "cards" in o:
+            a["cards"] = m.cheapest(o["cards"]["from"], o["cards"]["min"])
+            if sum(map(m.keep, a["cards"])) > 9:
+                return PASS
+        return a if t else PASS
+    if s != "突袭" and c.get("tone"):
+        most, must = o["targets"]["max"], not _opt(req, "pass")
+        if c["tone"] == "坏":
+            t = foes or (sorted(seats, key=m.worth, reverse=True)[:1] if must else [])
+        else:
+            hurt = c.get("want") == "血"
+            t = sorted((x for x in seats if m.friend(x)), key=lambda x: (m.pl[x]["hp"] - m.pl[x]["max_hp"] * 0.3 if hurt else m.pl[x]["hand_count"], -m.att[x]))
+            t = t or (sorted(seats, key=lambda x: -m.att.get(x, 0))[:1] if must else [])
+        return {"choice": "ok", "targets": t[:most]} if t else PASS
     if s == "神速":
         if not foes:
             return PASS
@@ -379,6 +497,31 @@ def cards(m, req):
             return PASS
         fix = [i for i in ids if _judge_good(c["reason"], m.cards[i]) == want]
         return {"choice": "ok", "cards": m.cheapest(fix, 1)} if fix and m.keep(m.cheapest(fix, 1)[0]) < 8 else PASS
+    if s == "清俭":
+        n = min(len(ids), _over(m))
+        return {"choice": "ok", "cards": m.cheapest(ids, n)} if n > 0 and any(m.friend(x) for x in m.pl if x != m.seat) else PASS
+    if s == "纵玄" and not c.get("put"):
+        return PASS
+    if s == "镇围":
+        junk = [i for i in m.cheapest(ids, 4) if m.keep(i) < (4.6 if c["owner"] == m.seat else 3.6)]
+        if c["owner"] not in (m.seat, None) and c["target"] != m.seat:
+            junk = junk[:1] if m.friend(c["owner"]) else []
+        return {"choice": "ok", "cards": junk[:3]} if junk else PASS
+    if s == "铁骑":
+        pay = m.cheapest(ids, 1)
+        rest = sum(m.cards[i]["name"] == "闪" for i in m.hand if i != pay[0])
+        return {"choice": "ok", "cards": pay} if rest and m.keep(pay[0]) < 7 or m.my["hp"] <= 1 and rest else PASS
+    if s == "谦逊·谋":
+        best = sorted(ids, key=lambda i: -m.keep(i))[:o["cards"]["max"]]
+        return {"choice": "ok", "cards": best} if c["trick"] in ("顺手牵羊", "过河拆桥", "火攻", "乐不思蜀") else PASS
+    if s == "醇醪":
+        spare = m.cheapest(ids, max(0, len(ids) - 1)) or (ids if len(m.hand) > 2 else [])
+        return {"choice": "ok", "cards": spare} if spare else PASS
+    if s == "明伐":
+        best = max(ids, key=lambda i: _rank(m.cards[i]) - 0.5 * m.keep(i))
+        return {"choice": "ok", "cards": [best]} if _rank(m.cards[best]) >= 8 and m.keep(best) < 8 else PASS
+    if s == "义绝":
+        return {"choice": "ok", "cards": [min(ids, key=lambda i: m.keep(i) + (0 if m.cards[i]["suit"] in "♥♦" else 1.5))]}
     if s == "拼点":
         ranks = {i: _rank(m.cards[i]) for i in ids}
         best = max(ids, key=lambda i: ranks[i] * 0.5 - m.keep(i) * 0.4)
@@ -406,8 +549,10 @@ def _judge_good(reason, c):
         return c["suit"] == "♣"
     if reason == "闪电":
         return not (c["suit"] == "♠" and 2 <= _rank(c) <= 9)
-    if reason in ("八卦阵", "铁骑"):
+    if reason in ("八卦阵", "铁骑", "恢拓"):
         return red
+    if reason in ("铁骑·界", "刚烈·界"):
+        return None
     if reason == "洛神":
         return not red
     if reason == "刚烈":
@@ -439,7 +584,7 @@ def pick(m, req):
         if o["label"].startswith("判定区"):
             return -5
         n = o["label"].split(" ")[-1]
-        if "枭姬" in t["skills"]:
+        if "枭姬" in t["skills"] or "旋风" in t["skills"]:
             return 1
         if n == "白银狮子" and t["hp"] < t["max_hp"]:
             return 2
@@ -459,6 +604,9 @@ def option(m, req):
     if s == "雌雄双股剑":
         o = _opt(req, "drop")
         return {"choice": "drop", "cards": m.cheapest(o["cards"]["from"], 1)} if o and not m.friend(c["source"]) else {"choice": "draw"}
+    got = _new_option(m, req, c, s)
+    if got:
+        return got
     if s == "反间":
         return {"choice": m.rng.choice(req["options"])["id"]}
     if s == "英魂":
@@ -478,9 +626,75 @@ def option(m, req):
     return {"choice": req["options"][0]["id"]}
 
 
+def _new_option(m, req, c, s):
+    """新武将的选择题。不认识的返回 None，按老办法处理。"""
+    def go(*order, **kw):
+        for oid in order:
+            if _opt(req, oid):
+                return dict(kw, choice=oid)
+        return None
+    hp = m.my["hp"]
+    if s == "固营":
+        return go("back", "give")
+    if s in ("勤学", "共苦"):
+        return go("heal", "draw") if hp <= 2 else go("draw")
+    if s == "飞扬":
+        o = max(req["options"], key=lambda o: "乐不思蜀" in o["label"])
+        pay = m.cheapest(o["cards"]["from"], 2) if "cards" in o else []
+        return {"choice": o["id"], "cards": pay} if pay and "闪电" not in o["label"] and sum(map(m.keep, pay)) < 11 else PASS
+    if s == "才识":
+        return go("heal", "pass") if hp <= 2 else PASS
+    if s == "殚心":
+        return go("up", "draw") if len(m.hand) >= 3 and m.rng.random() < 0.6 else go("draw")
+    if s == "荐言":
+        return go("锦囊")
+    if s == "攻心":
+        o = _opt(req, "弃")
+        return {"choice": "弃", "cards": o["cards"]["from"][:1]} if not m.friend(c["target"]) else PASS
+    if s == "反间·界":
+        return go("lose") if c["count"] >= 3 and hp >= 3 else go("drop") if hp <= 2 or c["count"] <= 2 else go("lose")
+    if s == "品第":
+        return go("draw") if m.friend(c["target"]) else go("drop")
+    if s == "矫诏":
+        if c["owner"] == m.seat or m.friend(c["owner"]):
+            return go(*(("顺手牵羊", "过河拆桥", "决斗", "杀") if m.rng.random() < 0.6 else ("过河拆桥", "决斗", "杀")))
+        return go("闪")
+    if s == "忠鉴":
+        return go("draw") if m.friend(c["target"]) else go("drop", "draw")
+    if s == "连诛":
+        o = _opt(req, "give")
+        pay = m.cheapest(o["cards"]["from"], 1) if o else []
+        if pay and m.keep(pay[0]) < 6 and not m.friend(c["source"]) and not m.friend(c["up"]):
+            return {"choice": "give", "cards": pay}
+        return go("draw")
+    if s == "镇围":
+        return go("damage", "draw") if not m.friend(c["target"]) else go("draw", "pass")
+    if s == "仁德·界":
+        if m.my["hp"] < m.my["max_hp"] and _opt(req, "用:桃"):
+            return go("用:桃")
+        o = _opt(req, "用:杀")
+        t = sorted((x for x in (o["targets"]["from"] if o else []) if m.foe(x, 0.2)), key=m.worth, reverse=True)
+        return {"choice": "用:杀", "targets": t[:1]} if t else PASS
+    if s == "谦逊·谋":
+        best, top = PASS, 3.0
+        for o in req["options"]:
+            for a, score in _plans(m, o, 0) if o.get("use") else ():
+                if score > top:
+                    best, top = a, score
+        return best
+    return None
+
+
+def _over(m):
+    """手牌比上限多几张。"""
+    return m.me.get("hand_counted", len(m.hand)) - (m.me["hand_limit"] or 0)
+
+
 def arrange(m, req):
     """观星：把有用的留在顶上，没用的放到底。"""
     left = sorted(req["context"]["cards"], key=lambda c: -KEEP.get(c["name"], GEAR.get(c["name"], 4)))
+    if req["context"]["skill"] == "恂恂":
+        return {"choice": "ok", "cards": [c["id"] for c in left[:2]]}
     top = []
     for j in reversed(m.my["judge_zone"]):
         ok = next((c for c in reversed(left) if _judge_good(j["acts_as"], c)), None)
@@ -494,18 +708,24 @@ def arrange(m, req):
 
 
 def give(m, req):
-    o = _opt(req, "ok")
+    o, skill = _opt(req, "ok"), req["context"]["skill"]
     ids, seats = o["cards"]["from"], o["targets"]["from"]
     pals = sorted((s for s in seats if s != m.seat and m.friend(s)), key=lambda s: m.pl[s]["hand_count"])
-    if len(ids) == 2 and pals and len(m.hand) >= m.my["hp"] + 1:
-        return {"choice": "ok", "cards": ids, "targets": pals[:1]}
+    if m.seat not in seats:             # 只能给别人
+        if skill == "清俭":
+            to = pals or sorted(seats, key=lambda s: -m.att.get(s, 0))
+            return {"choice": "ok", "cards": ids[:o["cards"]["max"]], "targets": to[:1]}
+        n = min(o["cards"]["max"], max(0, len(m.hand) - max(1, m.my["hp"])))
+        return {"choice": "ok", "cards": m.cheapest(ids, n), "targets": pals[:1]} if pals and n else PASS
+    if len(ids) >= 2 and pals and len(m.hand) >= m.my["hp"] + 1:
+        return {"choice": "ok", "cards": ids[:2], "targets": pals[:1]}
     return {"choice": "ok", "cards": ids, "targets": [m.seat]}
 
 
 # ================= 出牌阶段 =================
 def play(m, req):
     best, top = {"choice": "end"}, 0.0
-    over = len(m.hand) - (m.me["hand_limit"] or 0)
+    over = _over(m)
     for o in req["options"]:
         if o["id"] == "end":
             continue
@@ -534,11 +754,15 @@ def _plans(m, o, over):
         cost = max(0.0, (sum(map(m.keep, ids)) - 5 * len(ids)) * 0.6) + 0.3
 
     if use == "杀":
-        if not foes:
-            return
         t = [s for s in foes if not _blocked(m, s, o, cid)][:o["targets"]["max"]]
+        if t and "cards" in o and o["cards"]["min"] == 1 and any(not m.pl[s].get("in_my_range") for s in t):
+            red = [i for i in o["cards"]["from"] if i in m.hand and m.cards[i]["suit"] in ("♥♦" if m.me["turn"].get("诈降") else "♦")]
+            if red and ("武圣" in m.sk or m.me["turn"].get("诈降")):     # 够不着的人，得用对花色才杀得到
+                a["cards"] = m.cheapest(red, 1)
+            elif oid not in ("矫诏:用",):
+                t = [s for s in t if m.pl[s].get("in_my_range")]
         if t:
-            endless = "咆哮" in m.my["skills"] or m.my["equips"].get("武器", {}).get("name") == "诸葛连弩"
+            endless = "咆哮" in m.sk or m.my["equips"].get("武器", {}).get("name") == "诸葛连弩"
             hold = 1.5 * m.save if m.count(SHA) == 1 and not endless and m.my["hp"] <= 2 else 0
             yield dict(a, targets=t), 4.5 + 2 * m.bold + 0.4 * m.worth(t[0]) - cost - hold
     elif use == "桃":
@@ -547,7 +771,7 @@ def _plans(m, o, over):
     elif use == "酒":
         w = m.my["equips"].get("武器", {}).get("name")
         near = [p for p in m.pl.values() if p.get("in_my_range") and m.foe(p["seat"]) and p["alive"]]
-        fresh = m.me["turn"].get("杀", 0) == 0
+        fresh = m.me["turn"].get("杀", 0) == 0 or "咆哮" in m.sk
         if near and fresh and m.count(SHA) and (m.count(("酒",)) > 1 or m.my["hp"] > 1):
             weak = min(p["hand_count"] for p in near)
             yield a, 7.6 if weak <= 1 or over > 0 or w == "贯石斧" else 2 + 3 * m.bold
@@ -557,7 +781,7 @@ def _plans(m, o, over):
         if slot is None:
             if not (n == "藤甲" and m.my["chained"]):
                 yield a, 8.5
-        elif "枭姬" in m.my["skills"]:
+        elif "枭姬" in m.sk:
             yield a, 8.5
         elif GEAR.get(n, 4) > GEAR.get(m.my["equips"][slot]["name"], 4):
             yield a, 6
@@ -576,8 +800,8 @@ def _plans(m, o, over):
             if p["alive"] and p["seat"] != m.seat and p["equips"].get("防具", {}).get("name") != "藤甲":
                 w = -m.att.get(p["seat"], 0)
                 s += w * (2.2 if p["hp"] <= 1 else 1) * (0.5 if p["hand_count"] >= 4 else 1)
-                if w < 0 and p["hp"] <= 1 and p["role"] == "主公":
-                    s -= 6
+                if w < 0 and p["role"] == "主公":       # 群体锦囊最容易误伤主公
+                    s -= 6 if p["hp"] <= 1 else 2.5 if p["hp"] == 2 else 1 if p["hand_count"] <= 1 else 0
         yield a, 1.0 + 1.7 * s - cost
     elif use in ("过河拆桥", "顺手牵羊"):
         extra = 0.8 if use == "顺手牵羊" else 0
@@ -621,7 +845,6 @@ def _plans(m, o, over):
 
 
 def _same_slot(x, y):
-    from .cards import slot_of
     return slot_of(x) == slot_of(y)
 
 
@@ -700,6 +923,201 @@ def _skill(m, o, a, foes, pals, over):
         others = [p for p in m.pl.values() if p["alive"] and p["seat"] != m.seat]
         s = sum(-m.att.get(p["seat"], 0) * (2 if p["hp"] <= 1 else 1) for p in others)
         yield a, 1.5 * s
+
+
+    else:
+        for x in _new_skill(m, oid, o, a, ids, foes, pals, over, hp):
+            yield x
+
+
+def _new_skill(m, oid, o, a, ids, foes, pals, over, hp):
+    """新武将的主动技能。"""
+    T = o.get("targets", {}).get("from", [])
+    pay = m.cheapest([i for i in ids if i in m.hand] or ids, 1)
+    cheap = m.keep(pay[0]) if pay else 0
+    hurt = hp < m.my["max_hp"]
+    if oid == "仁德·界":
+        given = m.me["turn"].get("仁德", 0)
+        if pals and (over > 0 or given < 2 and len(m.hand) >= 2 and (hurt or len(m.hand) > 3)):
+            n = min(len(ids), max(over, 2 - given, 1))
+            yield dict(a, cards=m.cheapest(ids, n), targets=[max(pals, key=lambda s: m.att[s] * 3 - m.pl[s]["hand_count"])]), 3.6
+    elif oid == "义绝":
+        t = [s for s in foes if m.pl[s].get("in_my_range")] or foes
+        if t and cheap < 6:
+            yield dict(a, cards=pay, targets=t[:1]), 5.5 if m.count(SHA) else 3
+    elif oid == "荐言":
+        if m.my["gender"] == "男" or any(m.friend(s) and p["gender"] == "男" for s, p in m.pl.items() if p["alive"]):
+            yield a, 4
+    elif oid == "机捷":
+        yield a, 9
+    elif oid == "制衡·界":
+        junk = [i for i in ids if i in m.hand and m.keep(i) < 5.2]
+        if junk:
+            yield dict(a, cards=junk), 2.4 + 0.4 * len(junk)
+    elif oid in ("攻心", "忠鉴", "除害", "镇围"):
+        if foes and (oid != "除害" or max(_rank(c) for c in m.hand.values()) >= 5 if m.hand else True):
+            yield dict(a, targets=foes[:1], **({"cards": pay} if ids else {})), 4.6 + 0.2 * m.worth(foes[0])
+    elif oid == "苦肉·界":
+        if hp > 2 or hp == 2 and m.count(("桃", "酒")):
+            yield dict(a, cards=pay), 4.4 + m.bold
+    elif oid == "反间·界":
+        if foes:
+            yield dict(a, cards=pay, targets=foes[:1]), 4.5
+    elif oid == "国色·界:乐":
+        t = [s for s in foes if not m.pl[s]["flipped"]]
+        if t and cheap < 7:
+            yield dict(a, cards=pay, targets=[max(t, key=lambda s: m.pl[s]["hand_count"] + m.worth(s))]), 7
+    elif oid == "国色·界:解":
+        t = [s for s in T if m.friend(s)]
+        if t:
+            yield dict(a, cards=pay, targets=t[:1]), 7.5
+    elif oid.startswith("结姻·界"):
+        t = sorted((s for s in pals if m.pl[s]["hp"] != hp), key=lambda s: m.pl[s]["hp"])
+        t += [s for s in T if hurt and m.pl[s]["hp"] > hp and not m.friend(s)][:1]
+        for s in t[:2]:
+            use = pay
+            if oid.endswith("装"):
+                room = [i for i in ids if not any(_same_slot(m.cards[i]["name"], c["name"]) for c in m.pl[s]["equips"].values())]
+                use = m.cheapest(room, 1)
+                if not use or not m.friend(s):
+                    continue
+            yield dict(a, cards=use, targets=[s]), (6 if m.friend(s) else 4.5) - 0.3 * m.keep(use[0])
+    elif oid == "慎行":
+        junk = [i for i in m.cheapest(ids, 4) if m.keep(i) < 4.4 and i in m.hand]
+        for x in junk[1:]:
+            if (m.cards[x]["suit"] in "♥♦") != (m.cards[junk[0]]["suit"] in "♥♦"):
+                yield dict(a, cards=[junk[0], x]), 3
+                break
+    elif oid == "纵玄":
+        yield a, 4.5
+    elif oid == "青囊·界":
+        t = sorted((s for s in T if m.friend(s)), key=lambda s: (m.pl[s]["hp"], s != m.seat))
+        red = [i for i in ids if m.cards[i]["suit"] in "♥♦" and m.keep(i) < 6.5]
+        if t:
+            yield dict(a, cards=m.cheapest(red, 1) or pay, targets=t[:1]), 7
+    elif oid == "势斩":
+        t = sorted(foes, key=lambda s: m.pl[s]["hand_count"])
+        if t and m.count(SHA) >= 1 + m.pl[t[0]]["hand_count"] * 0.4 and hp > 1:
+            yield dict(a, targets=t[:1]), 4 + m.bold
+    elif oid == "明鉴":
+        if pals and (over > 1 or len(m.hand) == 1):
+            yield dict(a, targets=[max(pals, key=lambda s: m.att[s])]), 1.2
+    elif oid == "品第":
+        n = len(m.me["turn"].get("品第人", ())) + 1
+        t = [s for s in foes if m.pl[s]["hand_count"] >= n] + pals
+        if t and cheap < 5.5 + 0.4 * n:
+            yield dict(a, cards=pay, targets=t[:1]), 4.2
+    elif oid == "矫诏":
+        if not T:
+            yield dict(a, cards=pay), 5.5
+        elif pals:
+            yield dict(a, cards=pay, targets=pals[:1]), 5
+    elif oid == "安恤":
+        for low in sorted(pals, key=lambda s: m.pl[s]["hand_count"]):
+            high = [s for s in foes if m.pl[s]["hand_count"] > m.pl[low]["hand_count"]]
+            if high:
+                yield dict(a, targets=[low, high[0]]), 6.5
+                break
+        rich = sorted(foes, key=lambda s: m.pl[s]["hand_count"])
+        if len(rich) >= 2 and m.pl[rich[0]]["hand_count"] < m.pl[rich[-1]]["hand_count"]:
+            yield dict(a, targets=[rich[0], rich[-1]]), 2.5
+    elif oid == "睦阵:给":
+        t = [s for s in foes if any(GEAR.get(c["name"], 5.5) >= 5.5 for c in m.pl[s]["equips"].values())]
+        two = m.cheapest([i for i in ids if i in m.hand], 2)
+        if t and len(two) == 2 and sum(map(m.keep, two)) < 7:
+            yield dict(a, cards=two, targets=t[:1]), 3
+    elif oid == "睦阵:装":
+        for i in m.cheapest(ids, 3):
+            t = [s for s in pals if s in T and not any(_same_slot(m.cards[i]["name"], c["name"]) for c in m.pl[s]["equips"].values())]
+            if t and i in m.hand:
+                yield dict(a, cards=[i], targets=t[:1]), 4.5
+                break
+    elif oid == "戎备":
+        t = [s for s in T if m.friend(s) and len(m.pl[s]["equips"]) <= 1]
+        if t:
+            yield dict(a, targets=[min(t, key=lambda s: (s != m.seat, len(m.pl[s]["equips"])))]), 7
+    elif oid == "连诛":
+        black = [i for i in ids if m.cards[i]["suit"] in "♠♣" and i in m.hand]
+        if foes:
+            yield dict(a, cards=m.cheapest(black, 1) or pay, targets=foes[:1]), 5.5
+
+
+# ================= 说出来的和心里想的 =================
+def guess(view):
+    """替真人推一遍身份：每个没翻牌的人是各身份的可能性，附上最说明问题的几件事。"""
+    style = {"推理": 1.0, "多疑": 0.4, "记仇": 0, "激进": 0.5, "留牌": 0.5, "随性": 0, "伪装": 0}
+    odds, names = infer(view, style), {p["seat"]: p["name"] for p in view["players"]}
+    events = {e["n"]: e["text"] for e in view.get("events", ())}
+    out = []
+    for p in view["players"]:
+        s = p["seat"]
+        if s == view["me"]["seat"] or p["role"] or not p["alive"]:
+            continue
+        clues, kinds = [], {}
+        for a in view.get("acts", ()):
+            if a["from"] != s:
+                continue
+            one = {r: 0.0 for r in ROLES}
+            weigh(one, a, kinds, 0.6)
+            tilt = one["忠臣"] - one["反贼"]
+            near = [events[n] for n in (a["n"], a["n"] + 1, a["n"] - 1) if n in events]
+            text = next((t for t in near if p["name"] in t and names[a["to"]] in t), None) or next((t for t in near if p["name"] in t), "")
+            clues.append((abs(tilt), a["round"], "偏忠" if tilt > 0 else "偏反", text, a.get("forced")))
+        top, seen = [], set()
+        for w, rnd, side, text, forced in sorted(clues, key=lambda x: -x[0]):
+            if w < 0.15 or text in seen or len(top) == 3:
+                continue
+            seen.add(text)
+            top.append("第 %d 轮：%s（%s%s）" % (rnd, text, side, "，本来可以不接招" if forced else ""))
+        out.append({"seat": s, "name": p["name"], "general": p["general"], "odds": {r: round(x, 2) for r, x in odds[s].items()}, "why": top})
+    return out
+
+
+def thought(view, style=None):
+    """默认托管此刻的盘算，写成一句话，赛后复盘才看得到。"""
+    m = Mind(view, None, style)
+    if view["mode"] != "identity":
+        return "集中打最好打的那个"
+    bits = ["我是%s，%s" % (m.me["role"], m.plan)]
+    for r in ROLES:
+        who = [(m.read[s].get(r, 0), m.pl[s]["name"]) for s in m.read if m.pl[s]["alive"] and not m.pl[s]["role"]]
+        sure = ["%s %d%%" % (n, round(100 * x)) for x, n in sorted(who, reverse=True)[:3] if x >= 0.5]
+        if sure:
+            bits.append("像%s：%s" % (r, "、".join(sure)))
+    return "；".join(bits)
+
+
+def speak(view, rng, style=None):
+    """回合末要不要公开表态。返回 {"claim","doubt","trust"} 里的几样，或者 None。只给立场，台词由外面写。"""
+    if view["mode"] != "identity":
+        return None
+    m = Mind(view, rng, style)
+    if rng.random() > 0.2 + 0.25 * m.bold + 0.1 * (view["round"] <= 2):
+        return None
+    role, left = m.me["role"], view["role_left"]
+    prior = left["反贼"] / max(1, sum(left.values()) - 1)
+    face = view.get("public_read") or {}
+    who = [s for s, p in m.pl.items() if s != m.seat and p["alive"] and not p["role"]]
+    said = {(a["to"], a["say"]) for a in view.get("acts", ()) if a["from"] == m.seat and a.get("say")}
+    out = {}
+    if role in ("主公", "忠臣"):
+        bad = max(who, key=lambda s: m.read[s].get("反贼", 0), default=None)
+        good = max(who, key=lambda s: m.read[s].get("忠臣", 0), default=None)
+        if bad and m.read[bad].get("反贼", 0) > prior + 0.2:
+            out["doubt"] = [bad]
+        elif good and m.read[good].get("忠臣", 0) > 0.55:
+            out["trust"] = [good]
+    else:                               # 反贼和内奸：把脏水泼给大家已经起疑、但不是自己同伙的人
+        mark = [s for s in who if not (role == "反贼" and m.read[s].get("反贼", 0) > 0.5)]
+        t = max(mark, key=lambda s: face.get(str(s), {}).get("反贼", 0) + 0.2 * rng.random(), default=None)
+        if t:
+            out["doubt"] = [t]
+    mine = any(a.get("claim") for a in view.get("acts", ()) if a["from"] == m.seat)
+    if role != "主公" and not mine and rng.random() < (0.15 if role == "忠臣" else 0.35 * m.style["伪装"]):
+        out["claim"] = "忠臣"
+    if all((s, v) in said for k, v in (("doubt", -1), ("trust", 1)) for s in out.get(k, ())) and "claim" not in out:
+        return None                     # 说过的话不重复
+    return out or None
 
 
 def foes_near(m):

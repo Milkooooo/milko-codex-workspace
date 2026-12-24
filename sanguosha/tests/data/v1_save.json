@@ -1,0 +1,23 @@
+{
+ "format": "sgs-save",
+ "version": 1,
+ "game_id": "422ce6",
+ "commit": "25589d386cb31632b700fe4815127894001dc2390c333ed5cbb26e8bef49c29c",
+ "step": 15,
+ "round": 3,
+ "players": [
+  "丙",
+  "庚",
+  "丁",
+  "己",
+  "戊",
+  "乙",
+  "辛",
+  "甲"
+ ],
+ "over": false,
+ "note": "内容已封存，请用 sgs.py 读取，不要手工拆开，里面有全部暗牌和身份",
+ "nonce": "9e2ae12046dc5355a586e81905cfd405",
+ "mac": "023339364225befea9958ea5f0f99024300248c66b290cbccce224a89ad22705",
+ "sealed": "H3xHbylrsOBVzg9yX0RqY9n/HLh2BsK3qPAAMRGmxsx7etMv8chH9yn+YMxdRa2BF+SXvSymud1ib8js62rk/7twLywnM1ZVbtR7XRUgnNy/t9dRNPkCqwmmbXOAFYtQUS020Ib0YS0sTgDjvcvA5J/KA5F7njhVNqvNGhZQ8XJA68imP7Ud5jZ6s0Kx3rvzxCUebTBh7NpMLcuovvKbZGV8cevHBGVOJ8ax6Hsc8Uk5JnbueUAQ8/A5VEW8Eb/xteWOh42p5iKyoG2F01ZsBs9xU/3u7ipcMygLG4Hyv7iIGeQfrzB2dJC8cXnlyEoD6dXMVC1MaZ/d/W7EoQ9RIbwZShrZLNiY5OkNnhCPbaqHK1xEsruKcSng8UX/LyuwaB/NpGIVYqaqs9dlyvhP+qI1pwPBBJ7XLbjmcY7RnDqQ/xmN473VfJqa2CzN2bpoVUbQHR0OdpMTBXMKSAKGH/QBNXGUVNLC95llXjVxbx+Q38QdkLd0R2F9SIcv9VC/3WKkR8NxmQM2XXR9y0Dk/YkKZuplJI23hXl0FG+dm+JwsFt4EhFDwLbhpS2GTYk3YGBtycBOmLn0fmacaTobaZBxqurpPRRuUfHQO/6pfRg+ZSGZXFuGeLJMof1vDiHtI63hrE0/Qqxw/Lpuincu0COF6DfhHPDb6J1Zi0r3nQjeC2ApcpNoHrdYKEMGt/AGNMyyqFF414Ff3P53T6m7Pp6EIoCRss/+3kc9Ks9Ou91Okz78KSEijRnBC9qSBzrSWhmgkZEJBSO6aQoWfQoGfcWMREFXuJM3Chf3P6Np4M8BawIZiMXnyID+Zcue0ui0czvYb4Jfi0Nk45T9Imfom++wP70uGP+xbHmKqsUUKlC4EI0UpHdyXU8i/90dsx29mE4kQ8Gk68j4KycydMkgDP/yu2eBKUkCjSz5BUwxQ6kfYGvKlwl89ZIxVlASk59Wkn+k+VlEeKkSj2pCRfjkC63n2Pu0XNJB+9yUBTEbNbVcQJx+HALFyJsrSjIs3qP9RvS8szdqOQEWP9afpOGszwsjiW5LEqRD4qB2d+qsvW1tBXrpn/3RO34Nbro+dhtYghku/ebbGrBBUgv/35zeBxd1QMxQFzfbd7i64DKRoO46BEy+7N2a5anuVchfjyZZ4g6hO2nvBxBq1K1OrovXBnQDP1KFICxfH/T77KLmAwYoMRVCE+yoPqtua28dVBEdbgTKihJDCl3OoSNTqrnqytUPGmEGH7kLDiqEJ2mtWJ1fisFzP0pS6v0zmsnTIeQvkxLz/UIboVNgDqdIQJcbM0qJZZtcHS/G+yTv+BeMTf3Z/n7PesubQ26wBFTtQkQhVM8o1IXCUJyOlNd3NO5XW4rKFgAUBNtdTy96mvTYGKHIGjNoHa687EdevLhqdKBilu/Jq7G+KDdsRhH/RQWkdgViCHLn8V+m4CvcRDD99whsGxrjaWInm4Q68HaePTKhcwhi5pGsCbAjbx/cbaEfRJB7FB0PxUgRCTBL7nlSljxKL4Az4xSbEbHfbhpJAZzlw64hdaVBAt9fXacX+tNdFm+n2yd3RmU0KFxd+nLP9dE1sHi4FnXCeyW1sBTDfA++dtUJGi96GU5r9xPeUVSwOTagGXGFsLCb/zZCAttimhxJ/oE2ItHrm29J0Ile4VWpI1GrEs8e22VZjoXNRiu13guvlCoVQpqIYGK8oSETOrNWyhiZ7CEx3MA8AloSHqrM62DK6S6qYC4Y/YTQ1851fSLXqlV3DIh94YxPjL/GxW/6"
+}

@@ -1,5 +1,8 @@
 """把视野和战报排成手机上好读的文字。公开内容和私密内容分开写。"""
-ROLE_HINT = {"主公": "清掉反贼和内奸", "忠臣": "保护主公，清掉反贼和内奸", "反贼": "击倒主公", "内奸": "先清场，最后单挑主公"}
+from .generals import GENERALS, SKILL_TEXT, short
+
+ROLE_HINT = {"主公": "清掉反贼和内奸", "忠臣": "保护主公，清掉反贼和内奸", "反贼": "击倒主公", "内奸": "先清场，最后单挑主公",
+             "地主": "击倒两个农民", "农民": "和另一个农民一起击倒地主"}
 
 
 def _names(view):
@@ -32,6 +35,7 @@ def board(view):
             bits.append("⛓横置")
         if p["flipped"]:
             bits.append("🔄翻面")
+        bits += p.get("tokens", [])
         mark = "👉" if p["seat"] == view["turn_seat"] else ""
         out.append("%s%d号 %s%s ｜ %s" % (mark, p["seat"], name, role, " ｜ ".join(bits)))
     if view.get("role_left"):
@@ -48,9 +52,15 @@ def private(view):
     if me["draft"]:
         out.append("候选武将：" + "、".join(me["draft"][:12]) + ("……" if len(me["draft"]) > 12 else ""))
     for k, t in me["skill_text"].items():
-        out.append("〔%s〕%s" % (k, t))
+        out.append("〔%s〕%s" % (short(k), t))
+    for k, t in me.get("skill_later", {}).items():
+        out.append("（途中会得到）〔%s〕%s" % (short(k), t))
     if view["round"] or me["hand"]:
         out.append("手牌（%d 张）：%s" % (len(me["hand"]), "　".join("%d.%s" % (c["id"], c["text"]) for c in me["hand"]) or "没有"))
+    if me.get("locked"):
+        out.append("被锁住、暂时不能用的牌：" + "、".join("%d.%s" % (c["id"], c["text"]) for c in me["hand"] if c["id"] in me["locked"]))
+    for k, cards in me.get("pile", {}).items():
+        out.append("武将牌上的牌（%s）：%s" % (k, "　".join("%d.%s" % (c["id"], c["text"]) for c in cards)))
     known = ["%s：%s" % (p["name"], "、".join(c["text"] for c in p["known_hand"])) for p in view["players"] if p.get("known_hand")]
     if known:
         out.append("你知道的别人手牌：" + "；".join(known))
@@ -68,6 +78,8 @@ def ask(view):
     text = {c["id"]: c["text"] for c in view["me"]["hand"]}
     for p in view["players"]:
         text.update({c["id"]: c["text"] for c in p["equips"].values()})
+        text.update({c["id"]: c["text"] for c in p.get("known_hand", [])})
+    text.update({c["id"]: c["text"] for v in view["me"].get("pile", {}).values() for c in v})
     text.update({c["id"]: c["text"] for c in req["context"].get("cards", [])})
     out = [req["prompt"]]
     for o in req["options"]:
@@ -82,6 +94,19 @@ def ask(view):
             c = o["cards"]
             line += "；牌选 %s 张：%s" % (_span(c), "、".join("%d.%s" % (i, text.get(i, "?")) for i in c["from"]))
         out.append(line)
+        if req["kind"] == "general" and len(req["options"]) <= 12:     # 选将时把技能原文摆出来，不用凭印象
+            out += ["　〔%s〕%s" % (short(k), SKILL_TEXT[k]) for k in GENERALS[o["id"][8:]][3]]
+    return "\n".join(out)
+
+
+def guess(rows, name):
+    """身份推理表。"""
+    out = ["【只给%s看 · 按公开信息推的身份】" % name]
+    for r in rows:
+        odds = "　".join("%s %d%%" % (k, round(100 * x)) for k, x in sorted(r["odds"].items(), key=lambda t: -t[1]))
+        out.append("%d号 %s【%s】　%s" % (r["seat"], r["name"], r["general"], odds))
+        out += ["　· " + w for w in r["why"]]
+    out.append("这是按出牌行为算的倾向，不是答案。会演的人照样骗得过它。")
     return "\n".join(out)
 
 

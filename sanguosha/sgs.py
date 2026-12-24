@@ -16,6 +16,15 @@ def names(text):
     return [x.strip() for x in text.replace("，", ",").split(",") if x.strip()]
 
 
+def counts(text):
+    """闪电=0,杀=40 这样的写法。"""
+    out = {}
+    for x in names(text.replace("＝", "=")):
+        k, _, n = x.partition("=")
+        out[k.strip()] = int(n)
+    return out
+
+
 def build_parser():
     top = argparse.ArgumentParser(description="三国杀牌局程序：管洗牌、发牌、结算、存档，每个座位只看得到自己该看的")
     sub = top.add_subparsers(dest="cmd", required=True)
@@ -33,11 +42,16 @@ def build_parser():
     p.add_argument("--players", type=names, help="玩家名字，逗号隔开")
     p.add_argument("--me", help="真人玩家的名字，默认视角也用这个人")
     p.add_argument("--manual", type=names, help="其他由外面回答的人，逗号隔开；没写到的由程序托管")
-    p.add_argument("--mode", choices=["identity", "2v2"], help="身份局或 2v2")
+    p.add_argument("--mode", choices=["identity", "2v2", "doudizhu", "身份局", "斗地主"], help="玩法：身份局（默认）、2v2、doudizhu 斗地主")
+    p.add_argument("--edition", choices=["标准", "经典", "界限", "新版", "混战"], help="武将和牌堆用哪个版本，默认经典。各版本说明见 rules 版本")
+    p.add_argument("--landlord", help="斗地主指定谁当地主，不写就随机")
     p.add_argument("--roles", type=ints, help="主公,忠臣,反贼,内奸 的人数，例如 1,2,4,1")
-    p.add_argument("--pool", choices=["all", "standard"], help="武将池：全部 40 名，或只用标准 25 名")
-    p.add_argument("--choices", type=int, help="每人几个候选武将，默认 3")
+    p.add_argument("--pool", help="自己定武将池：武将名逗号隔开；不写就按版本来")
+    p.add_argument("--card-counts", type=counts, help="改牌堆张数，例如 闪电=0,桃=10")
+    p.add_argument("--choices", type=int, help="每人几个候选武将，默认 3，武将不够分会自动减少")
     p.add_argument("--free-pick", action="store_true", default=None, help="不发候选，直接从武将池里随便选")
+    p.add_argument("--pace", choices=["ask", "turn"], help="ask 轮到你才停（默认）；turn 每个人的回合结束都停一下，方便边打边聊")
+    p.add_argument("--archive", help="经历档案文件夹：开局时每个人带着自己以前的牌桌记忆上场")
     p.add_argument("--seed", help="洗牌种子，不写就随机")
     p.add_argument("--config", help="JSON 配置文件，可写全部开局选项")
     p.add_argument("--overwrite", action="store_true", default=None, help="覆盖同名存档")
@@ -57,6 +71,16 @@ def build_parser():
     p = add("run", "让托管的座位往下走，走到需要外面回答为止")
     p.add_argument("--seat")
     p.add_argument("--to-end", action="store_true", default=None, help="真人阵亡后，一口气看到结局")
+    p = add("say", "公开发言或表态，全桌都听得见，托管会各自决定信不信")
+    p.add_argument("--seat")
+    p.add_argument("--text", help="说的话，只记进战报")
+    p.add_argument("--claim", choices=["忠臣", "反贼", "内奸"], help="自称什么身份（可以撒谎）")
+    p.add_argument("--doubt", type=names, help="怀疑谁，名字或座位号，逗号隔开")
+    p.add_argument("--trust", type=names, help="力挺谁，名字或座位号，逗号隔开")
+    p = add("guess", "军师表：只按你看得到的信息推每个人是什么身份")
+    p.add_argument("--seat")
+    p = add("archive", "打完一局，给每个人各记一份经历，下一局开局时可以带上")
+    p.add_argument("--archive", required=True, help="放经历档案的文件夹")
     add("pending", "后台查：现在等谁回答")
     p = add("control", "改某个座位由谁操作")
     p.add_argument("--seat", required=True)
@@ -69,7 +93,7 @@ def build_parser():
     p = add("check", "核对某一步的校验码是不是程序给的")
     p.add_argument("--step", type=int)
     p.add_argument("--stamp")
-    p = add("rules", "查武将、技能、牌的说明", save=False)
+    p = add("rules", "查武将、技能、牌、版本、玩法、桌规、来源", save=False)
     p.add_argument("name", nargs="?")
     sub.add_parser("serve", help="逐行 JSON 模式：一行一个命令，一行一个结果")
     return top
@@ -101,6 +125,8 @@ def main(argv=None):
                 args["answers" if isinstance(a, list) else "answer"] = a
             else:
                 args["answer"] = {k: args.pop(k) for k in ("choice", "cards", "targets", "bottom") if k in args}
+        if isinstance(args.get("pool"), str) and args["pool"] not in ("all", "standard"):
+            args["pool"] = names(args["pool"])
     except (OSError, ValueError) as e:
         print("❌ 读不了这段内容：%s" % e)
         return 2

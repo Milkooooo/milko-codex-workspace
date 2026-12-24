@@ -89,14 +89,23 @@ _JUNZHENG = {
 }
 
 
-def build_deck(junzheng=True):
-    """返回按编号排列的牌表。编号固定不变：标准版 1-108，军争篇 109-160。"""
+def build_deck(junzheng=True, counts=None):
+    """返回按编号排列的牌表。编号固定不变：标准版 1-108，军争篇 109-160。
+
+    counts 可以改某种牌的张数，例如 {"闪电": 0, "桃": 14}。多出来的牌按原有花色点数循环复制。
+    """
     cards = []
     for table in ((_STANDARD, _JUNZHENG) if junzheng else (_STANDARD,)):
         for suit in SUITS:
             for i, names in enumerate(table[suit].split()):
                 for name in names.split("/"):
                     cards.append(Card(len(cards) + 1, suit, i + 1, name))
+    for name, n in sorted((counts or {}).items()):
+        have = [c for c in cards if c.name == name]
+        gone = set(c.id for c in have[n:])
+        last = max(c.id for c in cards)
+        cards = [c for c in cards if c.id not in gone]
+        cards += [Card(last + i + 1, have[i % len(have)].suit, have[i % len(have)].rank, name) for i in range(n - len(have))]
     return cards
 
 

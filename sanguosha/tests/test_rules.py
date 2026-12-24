@@ -18,6 +18,8 @@ class Table:
         cfg = {"players": names, "seed": "t", "mode": mode, "random_seats": False}
         if mode == "2v2":
             cfg["teams"] = [[names[0], names[3]], [names[1], names[2]]]
+        elif mode == "doudizhu":
+            cfg["landlord"] = names[0]
         else:
             roles = roles or ["主公"] + ["反贼"] * (len(names) - 2) + ["忠臣"]
             cfg["roles"] = [roles.count(r) for r in ("主公", "忠臣", "反贼", "内奸")]
@@ -337,7 +339,7 @@ class TestTricks(unittest.TestCase):
 class TestSkills(unittest.TestCase):
     def test_all_generals_have_code(self):
         src = ""
-        for name in ("engine.py", "base.py"):
+        for name in ("engine.py", "base.py", "skills.py"):
             with open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "sgs_engine", name), encoding="utf-8") as f:
                 src += f.read()
         for g in GENERALS.values():

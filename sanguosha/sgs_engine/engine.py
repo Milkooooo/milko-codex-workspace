@@ -1,7 +1,8 @@
 """牌局流程与全部结算。每次需要有人拿主意就 yield 一张 Req，外面把回答送回来再继续。"""
 from .base import ALL, PASS, Base, GameOver, Req, Rng, Use, opt
 from .cards import DELAYED, INSTANT, RANK_TEXT, SHA, SUITS, WEAPONS, slot_of
-from .generals import GENERALS, LORD_SKILLS, STANDARD
+from .generals import GENERALS, LORD_SKILLS, STANDARD, person, short
+from .skills import NEW_CONVERT, NEW_FN, Skills
 
 ROLE_SETS = {   # 主公、忠臣、反贼、内奸
     2: (1, 0, 1, 0), 3: (1, 0, 1, 1), 4: (1, 1, 1, 1), 5: (1, 1, 2, 1), 6: (1, 1, 3, 1), 7: (1, 2, 3, 1),
@@ -10,7 +11,7 @@ ROLE_SETS = {   # 主公、忠臣、反贼、内奸
 ROLE_NAMES = ("主公", "忠臣", "反贼", "内奸")
 # 出牌阶段的转化：技能 -> 当作什么牌
 CONVERT = {"武圣": "杀", "龙胆": "杀", "丈八蛇矛": "杀", "激将": "杀", "奇袭": "过河拆桥", "国色": "乐不思蜀",
-           "断粮": "兵粮寸断", "火计": "火攻", "连环": "铁索连环", "乱击": "万箭齐发"}
+           "断粮": "兵粮寸断", "火计": "火攻", "连环": "铁索连环", "乱击": "万箭齐发", **NEW_CONVERT}
 
 
 def arrange(cfg):
@@ -30,6 +31,14 @@ def arrange(cfg):
                     rng.shuffle(t)
         a, b = teams
         return [(a[0], "甲队"), (b[0], "乙队"), (b[1], "乙队"), (a[1], "甲队")]
+    if cfg.get("mode") == "doudizhu":
+        lord = cfg.get("landlord")
+        if lord is None:
+            lord = rng.pick(names)
+        rest = [n for n in names if n != lord]
+        if cfg.get("random_seats", True):
+            rng.shuffle(rest)
+        return [(lord, "地主")] + [(n, "农民") for n in rest]
     if cfg.get("random_seats", True):
         rng.shuffle(names)
     counts = cfg.get("roles") or ROLE_SETS[len(names)]
@@ -43,14 +52,16 @@ def arrange(cfg):
     return pairs[i:] + pairs[:i]
 
 
-class Engine(Base):
+class Engine(Skills, Base):
     def __init__(self, cfg):
         pairs = arrange(cfg)
         Base.__init__(self, dict(cfg, players=[n for n, _ in pairs]))
         self.mode = cfg.get("mode", "identity")
         for p, (_, role) in zip(self.players, pairs):
             p.role = role
-            p.revealed = self.mode == "2v2" or role == "主公"
+            p.revealed = self.mode != "identity" or role == "主公"
+        self.share = cfg.get("share_hands", self.mode == "2v2")     # 队友能不能互看手牌
+        self.extra = []         # 等着执行的额外回合
         self.draft = {}         # 座位 -> 候选武将（只给本人看）
         self.picked = {}        # 选了但还没亮的武将
 
@@ -62,6 +73,11 @@ class Engine(Base):
             self.round = 1
             while True:
                 yield from self.turn(p)
+                while self.extra:
+                    q = self.extra.pop(0)
+                    if q.alive:
+                        self.emit("回合", "%s 获得一个额外的回合" % q.name, seat=q.seat)
+                        yield from self.turn(q)
                 q = self.order(p, include=False)[0]
                 if q.seat <= p.seat:
                     self.round += 1
@@ -79,6 +95,9 @@ class Engine(Base):
         if self.mode == "2v2":
             self.emit("身份", "甲队：%s；乙队：%s" % tuple(
                 "、".join(p.name for p in self.players if p.role == t) for t in ("甲队", "乙队")))
+        elif self.mode == "doudizhu":
+            self.emit("身份", "地主：%s；农民：%s" % tuple(
+                "、".join(p.name for p in self.players if p.role == t) for t in ("地主", "农民")))
         else:
             self.emit("身份", "%s 亮出身份：【主公】，其他人各拿到一张暗的身份牌" % self.players[0].name,
                       {p.seat: "你的身份是【%s】" % p.role for p in self.players},
@@ -87,6 +106,11 @@ class Engine(Base):
         fixed = cfg.get("fixed_generals") or {}
         pool = [g for g in (cfg.get("pool") or list(GENERALS)) if g not in fixed.values()]
         self.rng.shuffle(pool)
+        met = {person(g) for g in fixed.values()}       # 同一个人只留一个版本
+        if cfg.get("free_pick"):
+            pool = [g for g in pool if person(g) not in met]
+        else:
+            pool = [g for g in pool if not (person(g) in met or met.add(person(g)))]
         for p in self.players:
             if p.name in fixed:
                 self.draft[p.seat] = [fixed[p.name]]
@@ -100,12 +124,13 @@ class Engine(Base):
         self.phase = "选将"
         for p in self.players:      # 主公先选先亮，其他人暗选后一起亮
             if p.seat not in self.draft:
-                taken = [self.players[0].general] + list(self.picked.values())
+                taken = {person(g) for g in self.picked.values()}
+                more = n + 2 if p.role == "地主" else n
                 if cfg.get("free_pick"):
-                    self.draft[p.seat] = [g for g in pool if g not in taken]
+                    self.draft[p.seat] = [g for g in pool if person(g) not in taken]
                 else:
-                    self.draft[p.seat], pool = pool[:n], pool[n:]
-            options = [opt("general:" + g, "%s（%s·%s·%d血）" % (g, GENERALS[g][0], "/".join(GENERALS[g][3]), GENERALS[g][2]))
+                    self.draft[p.seat], pool = pool[:more], pool[more:]
+            options = [opt("general:" + g, "%s（%s·%s·%d血）" % (g, GENERALS[g][0], "/".join(map(short, GENERALS[g][3])), GENERALS[g][2]))
                        for g in self.draft[p.seat]]
             if len(options) == 1:
                 g = self.draft[p.seat][0]
@@ -120,9 +145,9 @@ class Engine(Base):
                 self.reveal_general(p)
         self.phase = "发牌"
         self.rng.shuffle(self.deck)
-        extra = self.mode == "2v2" and cfg.get("balance_2v2", True)
+        extra = self.mode == "2v2" and cfg.get("balance_2v2", True) and cfg.get("seat4_extra", True)
         for p in self.players:
-            yield from self.draw(p, 5 if extra and p.seat == 4 else 4, "起始手牌")
+            yield from self.draw(p, 5 if extra and p.seat == 4 else 4, "起始手牌", how="开局")
 
     def reveal_general(self, p):
         g = self.picked[p.seat]
@@ -131,30 +156,41 @@ class Engine(Base):
         p.skills = [s for s in skills if s not in LORD_SKILLS or p.is_lord]
         if p.is_lord and len(self.players) >= 5:
             p.max_hp += 1
+        if p.role == "地主":
+            p.max_hp += 1
+            p.skills += ["飞扬", "跋扈"]
         p.hp = p.max_hp
         self.emit("亮将", "%s 选择了 %s（%s，%d 血）" % (p.name, g, p.kingdom, p.hp), seat=p.seat, general=g)
 
     def turn(self, p):
+        if self.cfg.get("pace") == "turn":      # 固定停在两个回合之间，和谁手里有什么牌无关，停的位置不会漏底
+            yield Req(p.seat, "pause", "要轮到 %s 了" % p.name, [opt("ok", "继续")])
         self.turn_player, self.phase = p, "回合开始"
         self.turn_no += 1
+        self.suits_gone = set()
         for q in self.players:
             q.t = {}
         if p.flipped:
-            p.flipped = False
-            self.emit("翻面", "%s 的武将牌翻回正面，跳过这个回合" % p.name)
+            yield from self.flip(p, "，跳过这个回合")
             return
         self.emit("回合", "—— 第 %d 轮 · %s 的回合 ——" % (self.round, p.name), seat=p.seat)
         skip = set()
+        self.s_begin(p)
         for step in (self.ph_prepare, self.ph_judge, self.ph_draw, self.ph_play, self.ph_discard, self.ph_end):
             yield from step(p, skip)
             if not p.alive:
                 break
+        self.watch.turn(self, p, "出牌" not in skip)
+        yield from self.s_over(p)
         for q in self.players:
             q.t = {}
 
     # ================= 各阶段 =================
     def ph_prepare(self, p, skip):
         self.phase = "准备阶段"
+        yield from self.s_prepare(p)
+        if not p.alive:
+            return
         if self.has(p, "英魂") and p.lost:
             x = p.lost
             q = yield from self.ask_target(p, "英魂", "英魂：选择一名其他角色",
@@ -169,20 +205,7 @@ class Engine(Base):
                 yield from self.draw(q, get, "英魂")
                 yield from self.must_drop(q, lose, "英魂")
         if self.has(p, "观星"):
-            cards = self.top(min(5, len(self.alive())))
-            ids = [c.id for c in cards]
-            a = yield Req(p.seat, "arrange", "观星：牌堆顶从上到下是 %s" % "、".join("%s(%d)" % (c.text, c.id) for c in cards),
-                          [opt("ok", "排好顺序：cards 从上到下放牌堆顶，剩下的放牌堆底", cards=ids, cmin=0, cmax=len(ids), arrange=ids),
-                           PASS], skill="观星", cards=[c.to_dict() for c in cards])
-            if a["choice"] == "ok":
-                for i in reversed(a["cards"]):
-                    self._place(self.cards[i], "deck")
-                for i in a["bottom"]:
-                    self._place(self.cards[i], "deck", bottom=True)
-                t, b = (["%s" % self.cards[i].text for i in a[k]] for k in ("cards", "bottom"))
-                self.emit("技能", "%s 发动【观星】，%d 张放在牌堆顶，%d 张放到牌堆底" % (p.name, len(t), len(b)),
-                          {p.seat: "你【观星】后，牌堆顶：%s；牌堆底：%s" % ("、".join(t) or "无", "、".join(b) or "无")},
-                          "%s【观星】：顶 %s；底 %s" % (p.name, "、".join(t) or "无", "、".join(b) or "无"))
+            yield from self.stargaze(p, min(5, len(self.alive())))
         if self.has(p, "洛神"):
             while p.alive and (yield from self.may(p, "洛神", "是否判定？黑色归你，还能继续")):
                 c = yield from self.do_judge(p, "洛神")
@@ -192,8 +215,32 @@ class Engine(Base):
                 if self.loc[c.id][0] == "process":
                     yield from self.move([c], "hand", p)
 
+    def stargaze(self, p, n):
+        """观星。返回放回牌堆顶的张数，没发动返回 None。"""
+        cards = self.top(n)
+        ids = [c.id for c in cards]
+        a = yield Req(p.seat, "arrange", "观星：牌堆顶从上到下是 %s" % "、".join("%s(%d)" % (c.text, c.id) for c in cards),
+                      [opt("ok", "排好顺序：cards 从上到下放牌堆顶，剩下的放牌堆底", cards=ids, cmin=0, cmax=len(ids), arrange=ids),
+                       PASS], skill="观星", cards=[c.to_dict() for c in cards])
+        if a["choice"] != "ok":
+            return None
+        self.put_back(a["cards"], a["bottom"])
+        t, b = (["%s" % self.cards[i].text for i in a[k]] for k in ("cards", "bottom"))
+        self.emit("技能", "%s 发动【观星】，%d 张放在牌堆顶，%d 张放到牌堆底" % (p.name, len(t), len(b)),
+                  {p.seat: "你【观星】后，牌堆顶：%s；牌堆底：%s" % ("、".join(t) or "无", "、".join(b) or "无")},
+                  "%s【观星】：顶 %s；底 %s" % (p.name, "、".join(t) or "无", "、".join(b) or "无"))
+        return len(t)
+
+    def put_back(self, top, bottom=()):
+        """按顺序放回牌堆：top 第一张在最上面。"""
+        for i in reversed(top):
+            self._place(self.cards[i], "deck")
+        for i in bottom:
+            self._place(self.cards[i], "deck", bottom=True)
+
     def ph_judge(self, p, skip):
         self.phase = "判定阶段"
+        yield from self.s_judge(p)
         if self.has(p, "神速"):
             q = yield from self.ask_target(p, "神速", "神速：跳过判定和摸牌阶段，视为对谁使用一张【杀】？",
                                            self.sha_targets(p, far=True), step=1)
@@ -219,6 +266,7 @@ class Engine(Base):
                     yield from self.move([c], "discard")
                 continue
             yield from self.move([c], "process")
+            yield from self.struck(use, None, p, True)
             j = yield from self.do_judge(p, name)
             suit, rank = j.suit, j.rank
             self.settle(j)
@@ -250,11 +298,15 @@ class Engine(Base):
 
     def ph_draw(self, p, skip):
         self.phase = "摸牌阶段"
-        if "摸牌" in skip:
+        if "摸牌" in skip or (yield from self.s_skip(p, "摸牌", "hand")):
+            self.note_skip(p, "摸牌")
             return
         n = 2
         if self.mode == "2v2" and self.cfg.get("balance_2v2", True) and self.turn_no == 1:
             n = 1
+        n = yield from self.s_draw(p, n)
+        if n < 0 or not p.alive:
+            return
         if self.has(p, "突袭"):
             seats = [q.seat for q in self.order(p, False) if q.hand]
             if seats:
@@ -274,15 +326,15 @@ class Engine(Base):
             n -= 1
             p.t["裸衣"] = True
             self.emit("技能", "%s 发动【裸衣】" % p.name)
-        yield from self.draw(p, n)
+        yield from self.draw(p, n, how="摸牌")
 
     def ph_play(self, p, skip):
         self.phase = "出牌阶段"
-        if "出牌" in skip:
-            p.t["跳过出牌"] = True
+        if "出牌" in skip or (yield from self.s_skip(p, "出牌", "hp")):
+            self.note_skip(p, "出牌")
             return
         if self.has(p, "神速"):
-            eq = [c.id for c in self.all_cards(p) if c.kind == "装备"]
+            eq = [c.id for c in self.mine(p) if c.kind == "装备"]
             seats = self.sha_targets(p, far=True)
             if eq and seats:
                 a = yield Req(p.seat, "target", "神速：跳过出牌阶段并弃一张装备牌，视为使用一张【杀】？",
@@ -292,24 +344,33 @@ class Engine(Base):
                     yield from self.drop(p, [self.cards[a["cards"][0]]], "神速")
                     yield from self.use_sha(p, Use("杀", [], "神速", p), [self.P(a["targets"][0])])
                     return
+        yield from self.s_play_start(p)
         while p.alive:
             a = yield Req(p.seat, "play", "出牌阶段：想做什么？", self.play_options(p) + [opt("end", "结束出牌阶段")],
                           check=lambda ans: self.play_check(p, ans))
             if a["choice"] == "end":
                 break
             yield from self.do_play(p, a)
+        self.lianzhu = None
 
     def ph_discard(self, p, skip):
         self.phase = "弃牌阶段"
-        over = len(p.hand) - self.hand_limit(p)
+        if (yield from self.s_skip(p, "弃牌", "equip")):
+            self.note_skip(p, "弃牌")
+            return
+        mine = [c for c in self.counted(p) if c.id not in self.locked]
+        over = min(len(mine), len(self.counted(p)) - self.hand_limit(p))
         if over <= 0:
             return
         if self.has(p, "克己") and not p.t.get("用过杀"):
             if (yield from self.may(p, "克己", "是否跳过弃牌阶段？")):
                 self.emit("技能", "%s 发动【克己】，跳过弃牌阶段" % p.name)
+                self.note_skip(p, "弃牌")
                 return
-        cards = yield from self.ask_cards(p, "弃牌", "弃牌阶段：手牌上限 %d，要弃 %d 张" % (self.hand_limit(p), over), p.hand, over)
+        cards = yield from self.ask_cards(p, "弃牌", "弃牌阶段：手牌上限 %d，要弃 %d 张" % (self.hand_limit(p), over), mine, over)
         yield from self.drop(p, cards)
+        if len(cards) >= 2 and self.has(p, "旋风"):
+            yield from self.xuanfeng(p)
 
     def ph_end(self, p, skip):
         self.phase = "结束阶段"
@@ -317,7 +378,8 @@ class Engine(Base):
             yield from self.draw(p, 1, "闭月")
         if self.has(p, "据守") and (yield from self.may(p, "据守", "摸三张牌然后翻面？")):
             yield from self.draw(p, 3, "据守")
-            self.flip(p)
+            yield from self.flip(p)
+        yield from self.s_end(p)
 
     # ================= 判定 / 伤害 / 濒死 =================
     def settle(self, c):
@@ -329,12 +391,14 @@ class Engine(Base):
         yield from self.move([c], "process")
         self.emit("判定", "%s 进行【%s】判定，翻出 %s" % (p.name, reason, c.text), seat=p.seat, reason=reason, card=c.id)
         for q in self.order(self.turn_player):
-            if self.has(q, "鬼才") and q.hand:
-                got = yield from self.ask_cards(q, "鬼才", "鬼才：%s 的【%s】判定是 %s，用手牌改判？" % (p.name, reason, c.text),
-                                                q.hand, 1, optional=True, target=p.seat, reason=reason, judge=c.to_dict())
+            better = self.has(q, "鬼才·界")
+            pool = self.free(q) + (list(q.equip.values()) if better else [])
+            if pool and (better or self.has(q, "鬼才")):
+                got = yield from self.ask_cards(q, "鬼才", "鬼才：%s 的【%s】判定是 %s，%s改判？" % (
+                    p.name, reason, c.text, "用一张牌" if better else "用手牌"), pool, 1, optional=True, target=p.seat, reason=reason, judge=c.to_dict())
                 if got:
                     self.emit("改判", "%s 发动【鬼才】，把判定牌换成 %s" % (q.name, got[0].text), seat=q.seat)
-                    yield from self.move(got, "process")
+                    yield from self.move(got, "process", how=Use(got[0].name, got, "鬼才", q))
                     self._place(c, "discard")
                     c = got[0]
         self.emit("判定结果", "%s 的【%s】判定结果：%s" % (p.name, reason, c.text), seat=p.seat, reason=reason, card=c.id)
@@ -349,15 +413,20 @@ class Engine(Base):
                         yield from self.draw(q, 1, "颂威")
         return c
 
-    def flip(self, p):
+    def flip(self, p, tail=""):
         p.flipped = not p.flipped
-        self.emit("翻面", "%s 的武将牌翻到%s" % (p.name, "背面" if p.flipped else "正面"), seat=p.seat)
+        self.emit("翻面", "%s 的武将牌翻到%s%s" % (p.name, "背面" if p.flipped else "正面", tail), seat=p.seat)
+        if not p.flipped:
+            yield from self.faen(p)
 
     def lose_hp(self, p, n, why):
         p.hp -= n
         self.emit("失去体力", "%s 失去 %d 点体力，现在 %d/%d（%s）" % (p.name, n, p.hp, p.max_hp, why), seat=p.seat, n=n, hp=p.hp)
+        self.unlock(p)
         if p.hp <= 0:
             yield from self.dying(p, None)
+        if p.alive and self.has(p, "诈降"):
+            yield from self.zhaxiang(p, n)
 
     def damage(self, src, q, n, use=None, nature=None, why="", no_armor=False, spread=False, blame=1.0):
         if not q.alive:
@@ -366,6 +435,8 @@ class Engine(Base):
             src = None
         if src and not spread and use and (use.is_sha or use.name == "决斗") and src.t.get("裸衣"):
             n += 1
+        if src:
+            n += self.s_bonus(src, q, use, spread)
         arm = None if no_armor else self.armor(q)
         if arm == "藤甲" and nature == "火焰":
             n += 1
@@ -377,7 +448,12 @@ class Engine(Base):
         if chained:
             q.chained = False
         near = bool(src) and self.distance(src, q) <= 1
+        if use and use.is_sha and self.has(q, "耀武"):
+            yield from self.yaowu(src, q, use)
         q.hp -= n
+        self.unlock(q)
+        if use:
+            use.dealt += n
         self.stats[q.seat]["受到伤害"] += n
         if src:
             self.stats[src.seat]["造成伤害"] += n
@@ -390,6 +466,8 @@ class Engine(Base):
             yield from self.dying(q, src)
         if src and src.alive and self.has(src, "狂骨") and near:
             self.heal(src, n, "狂骨")
+        if src and src.alive:
+            yield from self.s_dealt(src, q, n, use)
         if q.alive:
             yield from self.after_hurt(src, q, n, use)
         if chained and not spread:
@@ -413,8 +491,9 @@ class Engine(Base):
             self.settle(c)
             if suit != "♥" and src.alive:
                 options = [opt("hurt", "受到 1 点伤害")]
-                if len(src.hand) >= 2:
-                    options.insert(0, opt("drop", "弃两张手牌", cards=[c.id for c in src.hand], cmin=2))
+                loose = [c.id for c in src.hand if c.id not in self.locked]
+                if len(loose) >= 2:
+                    options.insert(0, opt("drop", "弃两张手牌", cards=loose, cmin=2))
                 a = yield Req(src.seat, "option", "刚烈：弃两张手牌，或受到 %s 造成的 1 点伤害" % q.name, options,
                               skill="刚烈", source=q.seat)
                 if a["choice"] == "drop":
@@ -431,7 +510,7 @@ class Engine(Base):
                 self.emit("技能", "%s 对 %s 发动【放逐】" % (q.name, r.name))
                 self.mark(q, r, *((0, 1) if r.flipped else (1, 0)))
                 yield from self.draw(r, q.lost, "放逐")
-                self.flip(r)
+                yield from self.flip(r)
         for _ in range(n):
             if q.alive and self.has(q, "节命"):
                 seats = [x.seat for x in self.alive() if len(x.hand) < min(5, x.max_hp)]
@@ -441,25 +520,28 @@ class Engine(Base):
                 self.emit("技能", "%s 对 %s 发动【节命】" % (q.name, r.name))
                 self.mark(q, r, 0, 1)
                 yield from self.draw(r, min(5, r.max_hp) - len(r.hand), "节命")
+        if q.alive:
+            yield from self.s_hurt(src, q, n, use)
 
-    def yiji(self, q):
-        cards = self.top(2)
+    def yiji(self, q, n=2, skill="遗计"):
+        """看牌堆顶几张牌并分给任意角色。"""
+        cards = self.top(n)
         for c in cards:
             self._place(c, "process")
         names = "、".join("%s(%d)" % (c.text, c.id) for c in cards)
-        self.emit("技能", "%s 发动【遗计】，看了牌堆顶两张牌" % q.name, {q.seat: "你【遗计】看到：%s" % names},
-                  "%s【遗计】看到：%s" % (q.name, names))
+        self.emit("技能", "%s 发动【%s】，看了牌堆顶 %d 张牌" % (q.name, skill, n), {q.seat: "你【%s】看到：%s" % (skill, names)},
+                  "%s【%s】看到：%s" % (q.name, skill, names))
         rest = list(cards)
         while rest:
-            a = yield Req(q.seat, "give", "遗计：把哪些牌给谁？（可以分两次给，也可以给自己）",
+            a = yield Req(q.seat, "give", "%s：把哪些牌给谁？（可以分%s次给，也可以给自己）" % (skill, "两" if n == 2 else "几"),
                           [opt("ok", "分牌", cards=[c.id for c in rest], cmin=1, cmax=len(rest),
-                               targets=[x.seat for x in self.order(q)])], skill="遗计", cards=[c.to_dict() for c in rest])
+                               targets=[x.seat for x in self.order(q)])], skill=skill, cards=[c.to_dict() for c in rest])
             give, r = [self.cards[i] for i in a["cards"]], self.P(a["targets"][0])
             rest = [c for c in rest if c not in give]
             names = "、".join(c.text for c in give)
-            self.emit("技能", "%s 把 %d 张【遗计】牌给了 %s" % (q.name, len(give), "自己" if r is q else r.name),
+            self.emit("技能", "%s 把 %d 张【%s】牌给了 %s" % (q.name, len(give), skill, "自己" if r is q else r.name),
                       {q.seat: "你把 %s 给了 %s" % (names, "自己" if r is q else r.name),
-                       r.seat: "你得到【遗计】牌：%s" % names},
+                       r.seat: "你得到【%s】牌：%s" % (skill, names)},
                       "%s 把 %s 给了 %s" % (q.name, names, r.name))
             self.mark(q, r, 0, 0.6 * len(give))
             yield from self.move(give, "hand", r, seen={q.seat, r.seat})
@@ -474,25 +556,37 @@ class Engine(Base):
                 yield from self.move(cards, "discard")
                 q.flipped = q.chained = False
                 yield from self.draw(q, 3, "涅槃")
-                q.hp = 3
-                self.emit("回复", "%s 体力回复到 3/%d" % (q.name, q.max_hp), seat=q.seat, hp=3)
+                q.hp = min(3, q.max_hp)
+                self.emit("回复", "%s 体力回复到 %d/%d" % (q.name, q.hp, q.max_hp), seat=q.seat, hp=q.hp)
                 return
+        yield from self.s_dying(q)
+        if q.hp > 0 or not q.alive:
+            return
         tp = self.turn_player
         for r in self.order(tp):
-            if tp.alive and self.has(tp, "完杀") and r is not tp and r is not q:
-                continue
+            banned = tp.alive and self.has(tp, "完杀") and r is not tp and r is not q
             while q.hp <= 0 and r.alive:
-                options = self.card_ways(r, "桃") + (self.card_ways(r, "酒") if r is q else [])
+                options = [] if banned else self.card_ways(r, "桃") + (self.card_ways(r, "酒") if r is q else [])
+                wine = r.pile.get("醇") if self.has(r, "醇醪") else None
+                if wine:
+                    options.append(opt("醇醪", "醇醪：移去一张“醇”，视为%s使用【酒】" % ("你" if r is q else q.name), cards=[c.id for c in wine]))
                 if not options:
                     break
                 a = yield Req(r.seat, "save", "%s 濒死，体力 %d，还差 %d 个【桃】。救不救？" % (
                     "你" if r is q else q.name, q.hp, 1 - q.hp), options + [PASS], target=q.seat, need=1 - q.hp)
                 if a["choice"] == "pass":
                     break
+                if a["choice"] == "醇醪":
+                    c = self.cards[a["cards"][0]]
+                    self.emit("救援", "%s 移去一张“醇”（%s），视为%s使用【酒】" % (r.name, c.text, "自己" if r is q else q.name), seat=r.seat, target=q.seat)
+                    self.mark(r, q, 0, 2)
+                    yield from self.move([c], "discard")
+                    self.heal(q, 1, src=r)
+                    continue
                 use = self.make_use(r, "桃", a)
                 self.emit("救援", "%s 对 %s 使用 %s" % (r.name, "自己" if r is q else q.name, use.text), seat=r.seat, target=q.seat)
                 self.mark(r, q, 0, 2)
-                yield from self.move(use.subs, "process")
+                yield from self.move(use.subs, "process", how=use)
                 boost = q.is_lord and self.has(q, "救援") and r is not q and r.kingdom == "吴" and use.name == "桃"
                 self.heal(q, 2 if boost else 1, "救援" if boost else "", src=r)
                 self.cleanup(use)
@@ -508,6 +602,8 @@ class Engine(Base):
         if src:
             self.stats[src.seat]["击杀"].append(q.name)
         self.check_win()
+        if self.has(q, "追忆"):
+            yield from self.zhuiyi(q, src)
         for r in self.order(q):
             if self.has(r, "行殇") and self.all_cards(q) and (yield from self.may(r, "行殇", "是否获得 %s 的所有牌？" % q.name)):
                 hand, eq = list(q.hand), list(q.equip.values())
@@ -517,7 +613,7 @@ class Engine(Base):
                     "%s【行殇】得到：%s" % (r.name, "、".join(c.text for c in hand + eq)))
                 yield from self.move(hand, "hand", r, seen={r.seat, q.seat})
                 yield from self.move(eq, "hand", r)
-        rest = self.all_cards(q) + [c for c, _ in q.judge]
+        rest = self.all_cards(q) + [c for c, _ in q.judge] + [c for v in q.pile.values() for c in v]
         if rest:
             self.emit("弃牌", "%s 的牌进入弃牌堆：%s" % (q.name, "、".join(c.text for c in rest)))
             yield from self.move(rest, "discard")
@@ -526,6 +622,15 @@ class Engine(Base):
             mate = next((r for r in self.alive() if r.role == q.role), None)
             if mate:
                 yield from self.draw(mate, 1, "队友阵亡")
+        elif self.mode == "doudizhu":
+            for r in self.alive():
+                if r.role == q.role:
+                    a = yield Req(r.seat, "option", "队友阵亡，选一项", [opt("draw", "摸两张牌")] + (
+                        [opt("heal", "回复 1 点体力")] if r.lost else []), skill="共苦")
+                    if a["choice"] == "heal":
+                        self.heal(r, 1, "共苦")
+                    else:
+                        yield from self.draw(r, 2, "共苦")
         elif src and src.alive:
             if q.role == "反贼":
                 yield from self.draw(src, 3, "击倒反贼")
@@ -535,7 +640,7 @@ class Engine(Base):
 
     def check_win(self):
         live = self.alive()
-        if self.mode == "2v2":
+        if self.mode != "identity":
             teams = {p.role for p in live}
             if len(teams) == 1:
                 t = teams.pop()
@@ -551,39 +656,51 @@ class Engine(Base):
     # ================= 出牌的办法 =================
     def card_ways(self, p, need):
         """p 手上有哪些牌能当 need 用。"""
-        def ids(cards):
-            return [c.id for c in cards]
         names = SHA if need == "杀" else (need,)
-        out = [opt("card:%d" % c.id, "%s(%d)" % (c.text, c.id)) for c in p.hand if c.name in names]
+        hand = self.free(p)
+        every = hand + list(p.equip.values())
+        out = [opt("card:%d" % c.id, "%s(%d)" % (c.text, c.id)) for c in hand if c.name in names]
         conv = []
         if need == "杀":
-            if self.has(p, "武圣"):
-                conv.append(("武圣", [c for c in self.all_cards(p) if c.color == "red" and c.name not in SHA], 1))
-            if self.has(p, "龙胆"):
-                conv.append(("龙胆", [c for c in p.hand if c.name == "闪"], 1))
+            for skill in ("武圣", "武圣·界"):
+                if self.has(p, skill):
+                    conv.append((skill, [c for c in every if c.color == "red" and c.name not in SHA], 1))
+            for skill in ("龙胆", "龙胆·界"):
+                if self.has(p, skill):
+                    conv.append((skill, [c for c in hand if c.name == "闪"], 1))
             if self.weapon(p) == "丈八蛇矛":
-                conv.append(("丈八蛇矛", p.hand, 2))
+                conv.append(("丈八蛇矛", hand, 2))
         elif need == "闪":
             if self.has(p, "倾国"):
-                conv.append(("倾国", [c for c in p.hand if c.color == "black"], 1))
-            if self.has(p, "龙胆"):
-                conv.append(("龙胆", [c for c in p.hand if c.name in SHA], 1))
+                conv.append(("倾国", [c for c in hand if c.color == "black"], 1))
+            for skill in ("龙胆", "龙胆·界"):
+                if self.has(p, skill):
+                    conv.append((skill, [c for c in hand if c.name in SHA], 1))
         elif need == "桃":
             if self.has(p, "急救") and p is not self.turn_player:
-                conv.append(("急救", [c for c in self.all_cards(p) if c.color == "red" and c.name != "桃"], 1))
+                conv.append(("急救", [c for c in every if c.color == "red" and c.name != "桃"], 1))
+            if self.has(p, "龙胆·界"):
+                conv.append(("龙胆·界:桃", [c for c in hand if c.name == "酒"], 1))
+        elif need == "酒":
+            if self.has(p, "乡害"):
+                conv.append(("乡害", [c for c in hand if c.kind == "装备"], 1))
+            if self.has(p, "龙胆·界"):
+                conv.append(("龙胆·界:酒", [c for c in hand if c.name == "桃"], 1))
         elif need == "无懈可击":
             if self.has(p, "看破"):
-                conv.append(("看破", [c for c in p.hand if c.color == "black" and c.name != need], 1))
+                conv.append(("看破", [c for c in hand if c.color == "black" and c.name != need], 1))
         for skill, cards, n in conv:
             if len(cards) >= n:
-                out.append(opt(skill, "%s：%s当【%s】" % (skill, "两张手牌" if n == 2 else "一张牌", need), cards=ids(cards), cmin=n))
+                out.append(opt(skill, "%s：%s当【%s】" % (short(skill), "两张手牌" if n == 2 else "一张牌", need),
+                               cards=[c.id for c in cards], cmin=n))
         return out
 
     def make_use(self, p, need, a):
         if a["choice"].startswith("card:"):
             c = self.cards[int(a["choice"][5:])]
             return Use(c.name, [c], None, p)
-        return Use(need, [self.cards[i] for i in a["cards"]], a["choice"], p)
+        name = CONVERT[a["choice"]] if a["choice"] in ("乡害", "龙胆·界:酒") else need
+        return Use(name, [self.cards[i] for i in a["cards"]], short(a["choice"]), p)
 
     def note_sha(self, p):
         if self.turn_player is p and self.phase == "出牌阶段":
@@ -628,7 +745,7 @@ class Engine(Base):
             self.emit("打出", "%s %s了 %s" % (p.name, verb, use.text), seat=p.seat, card=use.name)
             if need == "杀":
                 self.note_sha(p)
-            yield from self.move(use.subs, "process")
+            yield from self.move(use.subs, "process", how=use)
             return use
         return None
 
@@ -675,7 +792,7 @@ class Engine(Base):
             self.emit("无懈可击", "%s 使用 %s，抵消 %s" % (q.name, hit.text, what), seat=q.seat, target=tgt.seat if tgt else None)
             if depth == 0 and tgt and use.name not in ("无中生有", "桃园结义", "五谷丰登", "闪电"):
                 self.mark(q, tgt, 0, 1)
-            yield from self.move(hit.subs, "process")
+            yield from self.move(hit.subs, "process", how=hit)
             yield from self.jizhi(q)
             again = yield from self.ask_wuxie(hit, q, None, depth=depth + 1)
             self.cleanup(hit)
@@ -684,6 +801,8 @@ class Engine(Base):
             self.emit("无效", "%s 的【无懈可击】被抵消" % q.name)
 
     def jizhi(self, p):
+        if self.has(p, "集智·界") and p.alive:
+            yield from self.jizhi_new(p)
         if self.has(p, "集智") and p.alive and (yield from self.may(p, "集智", "是否摸一张牌？")):
             yield from self.draw(p, 1, "集智")
 
@@ -691,18 +810,33 @@ class Engine(Base):
     def can_be_sha(self, q):
         return not (self.has(q, "空城") and not q.hand)
 
-    def sha_targets(self, p, without=(), far=False):
-        far = far or p.t.get("天义") == "赢"
+    def sha_targets(self, p, without=(), far=False, use=None):
+        """p 能对哪些座位出杀。use 是准备用的那张【杀】，有些技能只对特定花色放宽距离。"""
+        if p.t.get("禁外"):
+            return []
+        far = far or p.t.get("天义") == "赢" or (self.has(p, "咆哮·界") and p.t.get("用过杀"))
+        if use and ((use.suit == "♦" and self.has(p, "武圣·界")) or (use.color == "red" and p.t.get("诈降"))):
+            far = True
+        free = self.lianzhu_seat(p)
         return [q.seat for q in self.order(p, False)
-                if self.can_be_sha(q) and (far or self.in_range(p, q, without))]
+                if self.can_be_sha(q) and (far or q.seat == free or self.in_range(p, q, without))]
 
     def sha_quota(self, p, without=()):
         """出牌阶段还能不能主动出杀。"""
         if p.t.get("天义") == "输":
             return False
-        if self.has(p, "咆哮") or self.weapon(p, without) == "诸葛连弩":
+        if self.has(p, "咆哮") or self.has(p, "咆哮·界") or self.weapon(p, without) == "诸葛连弩":
             return True
-        return p.t.get("杀", 0) < 1 + (p.t.get("天义") == "赢")
+        return p.t.get("杀", 0) < 1 + (p.t.get("天义") == "赢") + p.t.get("多杀", 0) + self.has(p, "跋扈")
+
+    def sha_seats(self, p, uses, without=()):
+        """出牌阶段主动出杀能选的座位，uses 是可能的几种用法。次数用完后只剩连诛的目标。"""
+        ok = set()
+        for u in uses:
+            ok.update(self.sha_targets(p, without, use=u))
+        if not self.sha_quota(p, without):
+            ok &= {self.lianzhu_seat(p)} if p.t.get("天义") != "输" else set()
+        return [q.seat for q in self.order(p, False) if q.seat in ok]
 
     def sha_max(self, p, sub_ids):
         n = 1 + (p.t.get("天义") == "赢")
@@ -714,12 +848,14 @@ class Engine(Base):
         if use.name == "杀" and self.weapon(p) == "朱雀羽扇":
             if (yield from self.may(p, "朱雀羽扇", "把这张【杀】改成火【杀】？", target=targets[0].seat)):
                 use.name, use.skill = "火杀", use.skill or "朱雀羽扇"
+        yield from self.lihuo(p, use, targets)
         self.emit("使用", "%s 对 %s 使用 %s%s" % (p.name, "、".join(q.name for q in targets), use.text,
                                               "（%s）" % use.skill if use.skill else ""),
                   seat=p.seat, targets=[q.seat for q in targets], card=use.name)
         self.note_sha(p)
         drunk = p.t.pop("酒", 0)
-        yield from self.move([c for c in use.subs if self.loc[c.id][0] != "process"], "process")
+        fierce = self.s_sha(p, use)
+        yield from self.move([c for c in use.subs if self.loc[c.id][0] != "process"], "process", how=use)
         final = []
         for q in [x for x in self.order(p, False) if x in targets]:
             self.stats[p.seat]["出杀"][q.name] = self.stats[p.seat]["出杀"].get(q.name, 0) + 1
@@ -729,11 +865,14 @@ class Engine(Base):
                 final.append(q)
         for q in final:
             if p.alive and q.alive:
-                yield from self.sha_effect(p, use, q, drunk)
+                if fierce:
+                    q.t["封技"] = True
+                yield from self.sha_effect(p, use, q, drunk + fierce)
         self.cleanup(use)
+        yield from self.s_sha_done(p, use, final, fierce)
 
     def liuli(self, p, q):
-        if not self.has(q, "流离") or not self.all_cards(q):
+        if not self.has(q, "流离") or not self.mine(q):
             return q
 
         def reach(ids=()):
@@ -746,7 +885,7 @@ class Engine(Base):
             if a["choice"] == "ok" and a["targets"][0] not in reach(a["cards"]):
                 return "弃掉这张装备后就够不着这个人了"
         a = yield Req(q.seat, "target", "流离：%s 对你出【杀】，弃一张牌转给别人？" % p.name,
-                      [opt("ok", "弃一张牌并选择新目标", cards=[c.id for c in self.all_cards(q)], targets=seats), PASS],
+                      [opt("ok", "弃一张牌并选择新目标", cards=[c.id for c in self.mine(q)], targets=seats), PASS],
                       check=check, skill="流离", source=p.seat)
         if a["choice"] == "pass":
             return q
@@ -758,21 +897,24 @@ class Engine(Base):
 
     def sha_effect(self, p, use, q, drunk):
         w = self.weapon(p)
-        no_armor, no_dodge = w == "青釭剑", False
+        no_armor, no_dodge = w == "青釭剑", use.no_reply or use.no_dodge
         if w == "雌雄双股剑" and p.gender != q.gender and (yield from self.may(p, w, "让 %s 弃一张手牌或让你摸一张？" % q.name)):
             options = [opt("draw", "让 %s 摸一张牌" % p.name)]
-            if q.hand:
-                options.insert(0, opt("drop", "弃一张手牌", cards=[c.id for c in q.hand]))
+            loose = [c for c in q.hand if c.id not in self.locked]
+            if loose:
+                options.insert(0, opt("drop", "弃一张手牌", cards=[c.id for c in loose]))
             a = (yield Req(q.seat, "option", "雌雄双股剑：弃一张手牌，或让 %s 摸一张牌" % p.name, options,
-                           skill=w, source=p.seat)) if q.hand else {"choice": "draw"}
+                           skill=w, source=p.seat)) if loose else {"choice": "draw"}
             if a["choice"] == "drop":
                 yield from self.drop(q, [self.cards[a["cards"][0]]], w)
             else:
                 yield from self.draw(p, 1, w)
         if self.has(p, "铁骑") and (yield from self.may(p, "铁骑", "判定，红色则 %s 不能出【闪】？" % q.name)):
             c = yield from self.do_judge(p, "铁骑")
-            no_dodge = c.color == "red"
+            no_dodge = no_dodge or c.color == "red"
             self.settle(c)
+        if self.has(p, "铁骑·界"):
+            no_dodge = (yield from self.tieqi(p, q)) or no_dodge
         if self.has(p, "烈弓") and self.turn_player is p and self.phase == "出牌阶段" and (
                 len(q.hand) >= p.hp or len(q.hand) <= self.attack_range(p)):
             if (yield from self.may(p, "烈弓", "让 %s 不能出【闪】？" % q.name)):
@@ -803,7 +945,7 @@ class Engine(Base):
         w = self.weapon(p)
         if w == "寒冰剑" and self.all_cards(q) and (yield from self.may(p, w, "不造成伤害，改为弃 %s 两张牌？" % q.name, target=q.seat)):
             for _ in range(2):
-                c, _h = yield from self.pick_from(p, q, w)
+                c, _h = yield from self.pick_from(p, q, w, act="弃")
                 if c:
                     yield from self.drop(q, [c], w)
             return
@@ -821,14 +963,16 @@ class Engine(Base):
 
     def after_dodge(self, p, use, q):
         """杀被闪抵消后。返回 True 表示依然命中。"""
+        if self.has(p, "厉勇") and self.turn_player is p and self.phase == "出牌阶段":
+            p.t["厉勇"] = True
         if self.has(p, "猛进") and self.all_cards(q):
-            c, _h = yield from self.pick_from(p, q, "猛进", optional=True)
+            c, _h = yield from self.pick_from(p, q, "猛进", optional=True, act="弃")
             if c:
                 self.emit("技能", "%s 发动【猛进】" % p.name)
                 yield from self.drop(q, [c], "猛进")
         w = self.weapon(p)
         if w == "贯石斧":
-            cards = [c for c in self.all_cards(p) if c.name != "贯石斧"]
+            cards = [c for c in self.mine(p) if c.name != "贯石斧"]
             if len(cards) >= 2:
                 got = yield from self.ask_cards(p, w, "贯石斧：弃两张牌，让这张【杀】依然命中？", cards, 2, optional=True, target=q.seat)
                 if got:
@@ -844,35 +988,38 @@ class Engine(Base):
     def trick_targets(self, p, name, color, sub_ids=()):
         """返回 (可选目标, 最少, 最多)；不需要指定目标返回 ([], 0, 0)；不能用返回 None。"""
         def ok(q):
-            return not (color == "black" and self.has(q, "帷幕"))
-        others = [q for q in self.order(p, False) if ok(q)]
-        far = self.has(p, "奇才")
+            return not (color == "black" and self.has(q, "帷幕")) and not (q is p and p.t.get("禁己"))
+        others = [] if p.t.get("禁外") else [q for q in self.order(p, False) if ok(q)]
+        far = self.has(p, "奇才") or self.has(p, "奇才·界")
+        free = self.lianzhu_seat(p)
+        everyone = [q for q in ([p] if p.t.get("禁外") else self.order(p)) if ok(q)]
         if name == "过河拆桥":
             t = [q for q in others if self.all_cards(q) or q.judge]
         elif name == "顺手牵羊":
             t = [q for q in others if (self.all_cards(q) or q.judge) and not self.has(q, "谦逊")
-                 and (far or self.distance(p, q, sub_ids) <= 1)]
+                 and (far or q.seat == free or self.distance(p, q, sub_ids) <= 1)]
         elif name == "决斗":
             t = [q for q in others if self.can_be_sha(q)]
         elif name == "火攻":
-            t = [q for q in self.order(p) if ok(q) and any(c.id not in sub_ids for c in q.hand)]
+            t = [q for q in everyone if any(c.id not in sub_ids for c in q.hand)]
         elif name == "借刀杀人":
             t = [q for q in others if "weapon" in q.equip and self.sha_targets(q)]
             if not t:
                 return None
             return [q.seat for q in self.alive()], 2, 2
         elif name == "铁索连环":
-            t = [q for q in self.order(p) if ok(q)]
-            return ([q.seat for q in t], 1, min(2, len(t))) if t else None
+            return ([q.seat for q in everyone], 1, min(2, len(everyone))) if everyone else None
         elif name == "乐不思蜀":
             t = [q for q in others if not self.has(q, "谦逊") and all(n != name for _, n in q.judge)]
         elif name == "兵粮寸断":
             reach = 2 if self.has(p, "断粮") else 1
-            t = [q for q in others if all(n != name for _, n in q.judge) and (far or self.distance(p, q, sub_ids) <= reach)]
+            t = [q for q in others if all(n != name for _, n in q.judge) and (far or q.seat == free or self.distance(p, q, sub_ids) <= reach)]
         elif name == "闪电":
             return ([], 0, 0) if ok(p) and all(n != name for _, n in p.judge) else None
         elif name in ("南蛮入侵", "万箭齐发"):
             return ([], 0, 0) if others else None
+        elif name == "无中生有":
+            return None if p.t.get("禁己") else ([], 0, 0)
         else:
             return [], 0, 0
         return ([q.seat for q in t], 1, 1) if t else None
@@ -885,40 +1032,54 @@ class Engine(Base):
         if name in DELAYED:
             q = targets[0] if targets else p
             self.mark(p, q, 1.5)
-            yield from self.move(use.subs, "judge", q, as_name=name)
+            yield from self.move(use.subs, "judge", q, as_name=name, how=use)
             return
-        yield from self.move(use.subs, "process")
+        yield from self.move(use.subs, "process", how=use)
+        if use.suit == "♣" and self.has(p, "彰名"):
+            use.no_wuxie = use.no_reply = True
         yield from self.jizhi(p)
+        yield from self.fenwei(p, use, targets)
         yield from getattr(self, "tk_" + TRICK_FN[name])(p, use, targets)
         self.cleanup(use)
+
+    def lands(self, use, p, q, mute=None, sole=False):
+        """锦囊对 q 是否真的生效：先看有没有被奋威作废，再问无懈可击，最后处理谦逊。"""
+        if q.seat in use.void:
+            self.emit("无效", "【%s】对 %s 无效" % (use.name, q.name))
+            return False
+        if (yield from self.ask_wuxie(use, p, q, mute)):
+            return False
+        yield from self.struck(use, p, q, sole)
+        return q.alive
 
     def tk_aoe(self, p, use, targets):
         need = "杀" if use.name == "南蛮入侵" else "闪"
         mute = set()
+        sole = len(self.alive()) == 2
         for q in self.order(p, False):
             if not q.alive or (use.color == "black" and self.has(q, "帷幕")):
                 continue
             if self.armor(q) == "藤甲":
                 self.emit("无效", "%s 的【藤甲】挡住了【%s】" % (q.name, use.name))
                 continue
-            if (yield from self.ask_wuxie(use, p, q, mute)) or not q.alive:
+            if not (yield from self.lands(use, p, q, mute, sole)):
                 continue
-            got = yield from self.ask_card(q, need, "%s 的【%s】：打出一张【%s】吗？" % (p.name, use.name, need),
-                                           source=p.seat, card=use.name, damage=1)
+            got = None if use.no_reply else (yield from self.ask_card(q, need, "%s 的【%s】：打出一张【%s】吗？" % (p.name, use.name, need),
+                                           source=p.seat, card=use.name, damage=1))
             if got:
                 self.cleanup(got)
             else:
                 yield from self.damage(p, q, 1, use, why=use.name, blame=0.3)
 
     def tk_draw2(self, p, use, targets):
-        if not (yield from self.ask_wuxie(use, p, p)):
+        if (yield from self.lands(use, p, p, sole=True)):
             yield from self.draw(p, 2, "无中生有")
 
     def tk_peach(self, p, use, targets):
         mute = set()
         for q in self.order(p):
-            if q.hp < q.max_hp and not (use.color == "black" and self.has(q, "帷幕")):
-                if not (yield from self.ask_wuxie(use, p, q, mute)):
+            if q.hp < q.max_hp and not (use.color == "black" and self.has(q, "帷幕")) and not self.barred(p, q):
+                if (yield from self.lands(use, p, q, mute)):
                     self.heal(q, 1, "桃园结义")
 
     def tk_harvest(self, p, use, targets):
@@ -927,9 +1088,9 @@ class Engine(Base):
         self.emit("效果", "【五谷丰登】亮出：%s" % "、".join("%s(%d)" % (c.text, c.id) for c in pool))
         mute = set()
         for q in self.order(p):
-            if not q.alive or not pool or (use.color == "black" and self.has(q, "帷幕")):
+            if not q.alive or not pool or (use.color == "black" and self.has(q, "帷幕")) or self.barred(p, q):
                 continue
-            if (yield from self.ask_wuxie(use, p, q, mute)):
+            if not (yield from self.lands(use, p, q, mute)):
                 continue
             if len(pool) == 1:
                 c = pool[0]
@@ -944,16 +1105,16 @@ class Engine(Base):
 
     def tk_dismantle(self, p, use, targets):
         q = targets[0]
-        if (yield from self.ask_wuxie(use, p, q)) or not q.alive:
+        if not (yield from self.lands(use, p, q, sole=True)):
             return
-        c, _h = yield from self.pick_from(p, q, use.name, "hej")
+        c, _h = yield from self.pick_from(p, q, use.name, "hej", act="弃")
         if c:
             self.mark_take(p, q, c)
             yield from self.drop(q, [c], use.name)
 
     def tk_snatch(self, p, use, targets):
         q = targets[0]
-        if (yield from self.ask_wuxie(use, p, q)) or not q.alive:
+        if not (yield from self.lands(use, p, q, sole=True)):
             return
         c, hidden = yield from self.pick_from(p, q, use.name, "hej")
         if c:
@@ -961,41 +1122,42 @@ class Engine(Base):
             yield from self.gain(p, q, c, hidden, use.name)
 
     def mark_take(self, p, q, c):
-        if self.loc[c.id][0] == "judge":
-            self.mark(p, q, 0, 1.5)
+        if self.loc[c.id][0] == "judge":            # 闪电谁都怕，拆掉它算不上多大的人情
+            self.mark(p, q, 0, 0.4 if any(x is c and n == "闪电" for x, n in q.judge) else 1.5)
         else:
             self.mark(p, q, 1)
 
     def tk_duel(self, p, use, targets):
         q = targets[0]
         self.mark(p, q, 0.8)
-        if (yield from self.ask_wuxie(use, p, q)):
-            return
-        yield from self.duel(p, q, use)
+        if (yield from self.lands(use, p, q, sole=True)):
+            yield from self.duel(p, q, use)
 
     def duel(self, p, q, use):
         """p 对 q 决斗，q 先出杀。"""
         me, foe = q, p
         while me.alive and foe.alive:
             for i in range(2 if self.has(foe, "无双") else 1):
-                got = yield from self.ask_card(me, "杀", "与 %s 决斗，打出【杀】吗？%s" % (
+                got = None if use.no_reply and me is not use.user else (yield from self.ask_card(me, "杀", "与 %s 决斗，打出【杀】吗？%s" % (
                     foe.name, "（对方有无双，这是第 %d 张，共需 2 张）" % (i + 1) if self.has(foe, "无双") else ""),
-                    source=foe.seat, card="决斗", damage=1, starter=p.seat)
+                    source=foe.seat, card="决斗", damage=1, starter=p.seat))
                 if not got:
                     yield from self.damage(foe, me, 1, use, why="决斗", blame=0.5 if foe is p else 0.1)
                     return
+                if use.skill != "势斩" and (me is not p or use.skill == "离间"):       # 明明可以认输却选择接着打，也是一种态度
+                    self.watch.act(self, me, foe, h=0.45 if use.skill == "离间" else 0.25, force=True)
                 self.cleanup(got)
             me, foe = foe, me
 
     def tk_fire(self, p, use, targets):
         q = targets[0]
-        if (yield from self.ask_wuxie(use, p, q)) or not q.hand:
+        if not (yield from self.lands(use, p, q, sole=True)) or not q.hand:
             return
         got = yield from self.ask_cards(q, "火攻", "火攻：展示一张手牌", q.hand, 1, source=p.seat)
         c = got[0]
         self.known[c.id] = {r.seat for r in self.players} - {q.seat}
         self.emit("展示", "%s 展示了 %s" % (q.name, c.text), seat=q.seat)
-        same = [x for x in p.hand if x.suit == c.suit and x is not c]
+        same = [x for x in p.hand if x.suit == c.suit and x is not c and x.id not in self.locked]
         if not same:
             return
         pay = yield from self.ask_cards(p, "火攻", "火攻：弃一张 %s 手牌，对 %s 造成 1 点火焰伤害？" % (c.suit, q.name), same, 1,
@@ -1006,13 +1168,18 @@ class Engine(Base):
 
     def tk_chain(self, p, use, targets):
         for q in targets:
-            if q.alive and not (yield from self.ask_wuxie(use, p, q)):
-                q.chained = not q.chained
-                self.emit("铁索", "%s 的武将牌%s" % (q.name, "横置" if q.chained else "重置"), seat=q.seat)
+            if q.alive and (yield from self.lands(use, p, q, sole=len(targets) == 1)):
+                yield from self.chain(q)
+
+    def chain(self, q):
+        q.chained = not q.chained
+        self.emit("铁索", "%s 的武将牌%s" % (q.name, "横置" if q.chained else "重置"), seat=q.seat)
+        if q.chained:
+            yield from self.faen(q)
 
     def tk_borrow(self, p, use, targets):
         q, r = targets
-        if (yield from self.ask_wuxie(use, p, q)) or not q.alive:
+        if not (yield from self.lands(use, p, q, sole=True)):
             return
 
         def check(u):
@@ -1032,19 +1199,22 @@ class Engine(Base):
     # ================= 出牌阶段 =================
     def play_options(self, p):
         out = []
-        for c in p.hand:
+        wine = self.has(p, "乡害")
+        for c in self.free(p):
             tag = "%s(%d)" % (c.text, c.id)
             if c.name in SHA:
-                seats = self.sha_targets(p)
-                if seats and self.sha_quota(p):
+                seats = self.sha_seats(p, [Use(c.name, [c], None, p)])
+                if seats:
                     out.append(opt("card:%d" % c.id, tag, targets=seats, tmin=1, tmax=min(len(seats), self.sha_max(p, [c.id])), use="杀"))
             elif c.name == "桃":
-                if p.hp < p.max_hp:
+                if p.hp < p.max_hp and not p.t.get("禁己"):
                     out.append(opt("card:%d" % c.id, tag + " 回复1点体力", use="桃"))
             elif c.name == "酒":
-                if not p.t.get("喝过酒"):
+                if not p.t.get("喝过酒") and not p.t.get("禁己"):
                     out.append(opt("card:%d" % c.id, tag + " 下一张杀伤害+1", use="酒"))
             elif slot_of(c.name):
+                if wine or p.t.get("禁己"):
+                    continue
                 old = p.equip.get(slot_of(c.name))
                 out.append(opt("card:%d" % c.id, "%s 装备%s" % (tag, "，换下 " + old.text if old else ""), use="装备"))
             elif c.name in INSTANT + DELAYED and c.name != "无懈可击":
@@ -1054,33 +1224,39 @@ class Engine(Base):
                     label = tag
                     if c.name == "借刀杀人":
                         label += "（目标按顺序写：谁的刀、杀谁）"
-                        extra["pairs"] = [[q.seat, self.sha_targets(q)] for q in self.order(p, False) if "weapon" in q.equip
-                                          and self.sha_targets(q) and not (c.color == "black" and self.has(q, "帷幕"))]
+                        extra["pairs"] = self.borrow_pairs(p, c.color)
                     out.append(opt("card:%d" % c.id, label, use=c.name, **extra))
                 if c.name == "铁索连环":
                     out.append(opt("recast:%d" % c.id, tag + " 重铸，换一张牌", use="重铸"))
-        mine = self.all_cards(p)
+        mine, hand = self.mine(p), self.free(p)
+        usable = hand + list(p.equip.values())
 
         def ids(cards):
             return [c.id for c in cards]
-        if self.sha_quota(p):
-            seats = self.sha_targets(p)
+        if self.sha_quota(p) or self.lianzhu_seat(p):
             for o in self.card_ways(p, "杀"):
-                if not o["id"].startswith("card:") and seats:
+                if o["id"].startswith("card:"):
+                    continue
+                subs = [self.cards[i] for i in o["cards"]["from"]]
+                red = [c for c in subs if c.color == "red"][:2]
+                seats = self.sha_seats(p, [Use("杀", [c], o["id"], p) for c in subs] if o["cards"]["min"] == 1 else [
+                    Use("杀", red if len(red) == 2 else [], o["id"], p)])
+                if seats:
                     last = len(p.hand) == o["cards"]["min"]     # 可能是最后的手牌，方天画戟能多指定
                     most = self.sha_max(p, ids(p.hand) if last else [])
                     out.append(dict(opt(o["id"], o["label"], targets=seats, tmin=1, tmax=min(len(seats), most), use="杀"),
                                     cards=o["cards"]))
+            seats = self.sha_seats(p, [None])
             if seats and self.has(p, "激将") and not p.t.get("激将无人") and any(q.kingdom == "蜀" for q in self.order(p, False)):
                 out.append(opt("激将", "激将：请其他蜀势力角色替你出【杀】", targets=seats, tmin=1,
                                tmax=min(len(seats), self.sha_max(p, [])), use="杀"))
         for skill, cards, n, color in (
-                ("奇袭", [c for c in mine if c.color == "black" and c.name != "过河拆桥"], 1, "black"),
-                ("国色", [c for c in mine if c.suit == "♦"], 1, "red"),
-                ("断粮", [c for c in mine if c.color == "black" and c.kind != "锦囊"], 1, "black"),
-                ("火计", [c for c in p.hand if c.color == "red" and c.name != "火攻"], 1, "red"),
-                ("连环", [c for c in p.hand if c.suit == "♣" and c.name != "铁索连环"], 1, "black"),
-                ("乱击", p.hand, 2, None)):
+                ("奇袭", [c for c in usable if c.color == "black" and c.name != "过河拆桥"], 1, "black"),
+                ("国色", [c for c in usable if c.suit == "♦"], 1, "red"),
+                ("断粮", [c for c in usable if c.color == "black" and c.kind != "锦囊"], 1, "black"),
+                ("火计", [c for c in hand if c.color == "red" and c.name != "火攻"], 1, "red"),
+                ("连环", [c for c in hand if c.suit == "♣" and c.name != "铁索连环"], 1, "black"),
+                ("乱击", hand, 2, None)):
             if not self.has(p, skill) or len(cards) < n:
                 continue
             if skill == "乱击" and not any(sum(c.suit == s for c in cards) > 1 for s in SUITS):
@@ -1103,14 +1279,15 @@ class Engine(Base):
             out.append(opt("苦肉", "苦肉：失去1点体力，摸两张牌", use="技能"))
         if self.has(p, "反间") and p.hand and not p.t.get("反间"):
             out.append(opt("反间", "反间：让对方猜花色", targets=others, use="技能"))
-        if self.has(p, "结姻") and len(p.hand) >= 2 and not p.t.get("结姻"):
+        loose = [c for c in p.hand if c.id not in self.locked]
+        if self.has(p, "结姻") and len(loose) >= 2 and not p.t.get("结姻"):
             men = [q.seat for q in self.order(p, False) if q.gender == "男" and q.hp < q.max_hp]
             if men:
-                out.append(opt("结姻", "结姻：弃两张手牌，两人各回复1点体力", cards=ids(p.hand), cmin=2, targets=men, use="技能"))
-        if self.has(p, "青囊") and p.hand and not p.t.get("青囊"):
+                out.append(opt("结姻", "结姻：弃两张手牌，两人各回复1点体力", cards=ids(loose), cmin=2, targets=men, use="技能"))
+        if self.has(p, "青囊") and loose and not p.t.get("青囊"):
             hurt = [q.seat for q in self.order(p) if q.hp < q.max_hp]
             if hurt:
-                out.append(opt("青囊", "青囊：弃一张手牌，治疗一人", cards=ids(p.hand), targets=hurt, use="技能"))
+                out.append(opt("青囊", "青囊：弃一张手牌，治疗一人", cards=ids(loose), targets=hurt, use="技能"))
         if self.has(p, "离间") and mine and not p.t.get("离间"):
             men = [q.seat for q in self.order(p, False) if q.gender == "男"]
             if len(men) >= 2:
@@ -1133,6 +1310,7 @@ class Engine(Base):
                 out.append(opt("天义", "天义：拼点，赢了强化【杀】", targets=t, use="技能"))
         if self.has(p, "乱武") and "乱武" not in p.used_limit:
             out.append(opt("乱武", "乱武（限定技）：所有其他人出【杀】或掉血", use="技能"))
+        self.new_options(p, out, mine, hand)
         return out
 
     def play_check(self, p, a):
@@ -1141,20 +1319,17 @@ class Engine(Base):
         if ch.startswith("card:"):
             c = self.cards[int(ch[5:])]
             if c.name == "借刀杀人":
-                q, r = self.P(tg[0]), self.P(tg[1])
-                if q is p or "weapon" not in q.equip or (c.color == "black" and self.has(q, "帷幕")):
-                    return "第一个目标要是装备了武器的其他角色"
-                if r.seat not in self.sha_targets(q):
-                    return "%s 的攻击范围够不到 %s" % (q.name, r.name)
+                return self.borrow_check(p, c.color, self.P(tg[0]), self.P(tg[1]))
             return None
         if CONVERT.get(ch) == "杀":
             if ch == "激将":
                 return None
-            if not self.sha_quota(p, subs):
+            if not self.sha_quota(p, subs) and tg != [self.lianzhu_seat(p)]:
                 return "用掉这张武器后，这回合不能再出【杀】了"
-            far = [s for s in tg if s not in self.sha_targets(p, subs)]
+            ok = self.sha_targets(p, subs, use=Use("杀", [self.cards[i] for i in subs], ch, p))
+            far = [s for s in tg if s not in ok]
             if far:
-                return "用掉这张装备后够不着 %s" % "、".join(self.P(s).name for s in far)
+                return "用这样的牌出【杀】够不着 %s" % "、".join(self.P(s).name for s in far)
             if len(tg) > self.sha_max(p, subs):
                 return "这张【杀】最多指定 %d 个目标" % self.sha_max(p, subs)
         elif ch == "乱击":
@@ -1170,6 +1345,8 @@ class Engine(Base):
         elif ch == "离间":
             if not self.can_be_sha(self.P(tg[1])):
                 return "第二个人有【空城】，不能成为决斗目标"
+        else:
+            return self.new_check(p, ch, [self.cards[i] for i in subs], [self.P(s) for s in tg])
         return None
 
     def do_play(self, p, a):
@@ -1196,7 +1373,9 @@ class Engine(Base):
                     return
                 use.skill = ch
             else:
-                use = Use(CONVERT[ch], subs, ch, p)
+                use = Use(CONVERT[ch], subs, short(ch), p)
+        elif ch == "矫诏:用":
+            use = Use(p.t["矫诏牌"][1], [self.cards[p.t.pop("矫诏牌")[0]]], "矫诏", p)
         else:
             yield from getattr(self, "sk_" + SKILL_FN[ch])(p, ch, subs, tg)
             return
@@ -1205,41 +1384,48 @@ class Engine(Base):
             yield from self.use_sha(p, use, tg)
         elif use.name == "桃":
             self.emit("使用", "%s 使用 %s" % (p.name, use.text), seat=p.seat, card="桃")
-            yield from self.move(use.subs, "process")
+            yield from self.move(use.subs, "process", how=use)
             self.heal(p, 1)
             self.cleanup(use)
         elif use.name == "酒":
             self.emit("使用", "%s 使用 %s，本回合下一张【杀】伤害+1" % (p.name, use.text), seat=p.seat, card="酒")
             p.t["喝过酒"], p.t["酒"] = True, 1
-            yield from self.move(use.subs, "process")
+            yield from self.move(use.subs, "process", how=use)
             self.cleanup(use)
         elif slot_of(use.name):
-            c = use.subs[0]
-            self.emit("装备", "%s 装备了 %s" % (p.name, c.text), seat=p.seat, card=c.name)
-            yield from self.move([c], "process")
-            old = p.equip.get(slot_of(c.name))
-            if old:
-                yield from self.move([old], "discard")
-            if p.alive:
-                yield from self.move([c], "equip", p)
+            yield from self.use_equip(p, use.subs[0])
         else:
             yield from self.use_trick(p, use, tg)
 
     # ================= 主动技能 =================
+    def use_equip(self, p, c):
+        """使用一张装备牌，同一栏的旧装备进弃牌堆。"""
+        self.emit("装备", "%s 装备了 %s" % (p.name, c.text), seat=p.seat, card=c.name)
+        yield from self.move([c], "process", how=Use(c.name, [c], None, p))
+        old = p.equip.get(slot_of(c.name))
+        if old:
+            yield from self.move([old], "discard")
+        if p.alive and self.loc[c.id][0] == "process" and slot_of(c.name) not in p.equip:
+            yield from self.move([c], "equip", p)
+        self.settle(c)
+
     def must_drop(self, q, n, why):
-        cards = self.all_cards(q)
+        cards = self.mine(q)
         if not cards or n <= 0:
             return
         n = min(n, len(cards))
         got = cards if n == len(cards) else (yield from self.ask_cards(q, why, "%s：弃 %d 张牌" % (why, n), cards, n))
         yield from self.drop(q, got, why)
 
-    def pindian(self, p, q, why):
-        """拼点，返回 p 是否赢。"""
-        a = (yield from self.ask_cards(p, "拼点", "%s：和 %s 拼点，出一张手牌（点数大的赢）" % (why, q.name), p.hand, 1, target=q.seat))[0]
+    def pindian(self, p, q, why, card=None, bonus=0):
+        """拼点，返回 p 是否赢。card 是 p 已经定好的牌，bonus 是 p 额外加的点数。p 的最终点数留在 self.point 里。"""
+        a = card or (yield from self.ask_cards(p, "拼点", "%s：和 %s 拼点，出一张手牌（点数大的赢）" % (why, q.name), p.hand, 1, target=q.seat))[0]
         b = (yield from self.ask_cards(q, "拼点", "%s：%s 找你拼点，出一张手牌（点数大的赢）" % (why, p.name), q.hand, 1, target=p.seat))[0]
-        win = a.rank > b.rank
-        self.emit("拼点", "拼点：%s 出 %s，%s 出 %s，%s" % (p.name, a.text, q.name, b.text, p.name + ("赢" if win else "没赢")))
+        x, y = (min(13, c.rank + more + 2 * self.has(r, "明伐")) for c, r, more in ((a, p, bonus), (b, q, 0)))
+        win = x > y
+        self.point = x
+        tail = "（点数算 %d 比 %d）" % (x, y) if (x, y) != (a.rank, b.rank) else ""
+        self.emit("拼点", "拼点：%s 出 %s，%s 出 %s，%s%s" % (p.name, a.text, q.name, b.text, p.name + ("赢" if win else "没赢"), tail))
         yield from self.move([a], "discard")
         yield from self.move([b], "discard")
         return win
@@ -1309,9 +1495,11 @@ class Engine(Base):
 
     def duel_forced(self, a, b, use):
         keep = {k: list(v) for k, v in self.ledger.items() if k in ((a.seat, b.seat), (b.seat, a.seat))}
+        self.watch.shut = {a.seat, b.seat}
         try:                # 被离间打起来的伤害不算两人之间的敌意
             yield from self.duel(a, b, use)
         finally:
+            self.watch.shut = ()
             for k in ((a.seat, b.seat), (b.seat, a.seat)):
                 if k in keep:
                     self.ledger[k] = keep[k]
@@ -1379,5 +1567,5 @@ class Engine(Base):
 TRICK_FN = {"过河拆桥": "dismantle", "顺手牵羊": "snatch", "决斗": "duel", "借刀杀人": "borrow", "无中生有": "draw2",
             "南蛮入侵": "aoe", "万箭齐发": "aoe", "五谷丰登": "harvest", "桃园结义": "peach", "火攻": "fire", "铁索连环": "chain"}
 SKILL_FN = {"仁德": "rende", "制衡": "zhiheng", "苦肉": "kurou", "反间": "fanjian", "结姻": "jieyin", "青囊": "qingnang",
-            "离间": "lijian", "强袭:体力": "qiangxi", "强袭:武器": "qiangxi", "驱虎": "quhu", "天义": "tianyi", "乱武": "luanwu"}
+            "离间": "lijian", "强袭:体力": "qiangxi", "强袭:武器": "qiangxi", "驱虎": "quhu", "天义": "tianyi", "乱武": "luanwu", **NEW_FN}
 __all__ = ["ALL", "Engine", "RANK_TEXT", "ROLE_NAMES", "ROLE_SETS", "STANDARD"]

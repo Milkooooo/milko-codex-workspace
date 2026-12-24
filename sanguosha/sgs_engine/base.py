@@ -2,7 +2,8 @@
 import hashlib
 
 from .cards import MINUS_HORSES, PLUS_HORSES, SHA, SLOT_TEXT, WEAPONS, build_deck, slot_of
-from .generals import AUTO_SKILLS, GENERALS
+from .generals import AUTO_SKILLS, GENERALS, LOCKED, short
+from .reason import Watcher
 
 ALL = "all"          # 所有人都看得到
 BLACK_WHITE = {"♠": "black", "♣": "black", "♥": "red", "♦": "red"}
@@ -51,6 +52,8 @@ class Player:
         self.buried = False         # 阵亡且牌已清理完
         self.used_limit = set()     # 已发动的限定技
         self.t = {}                 # 本回合标记
+        self.marks = {}             # 跨回合的标记
+        self.pile = {}              # 武将牌上的牌：名目 -> [牌]
 
     @property
     def is_lord(self):
@@ -69,7 +72,9 @@ class Use:
         colors = {c.color for c in self.subs}
         self.suit = self.subs[0].suit if len(self.subs) == 1 else None
         self.color = colors.pop() if len(colors) == 1 else None
-        self.no_wuxie = False
+        self.no_wuxie = self.no_reply = self.no_dodge = False   # 不能被无懈 / 不能被响应 / 不能出闪
+        self.void = ()          # 对哪些座位无效
+        self.dealt = 0          # 已经造成的伤害
 
     @property
     def is_sha(self):
@@ -170,16 +175,20 @@ class Base:
         self.players = [Player(i + 1, n) for i, n in enumerate(config["players"])]
         for p in self.players:
             p.auto = config.get("auto", True)
-        self.cards = {c.id: c for c in build_deck(config.get("junzheng", True))}
+        self.cards = {c.id: c for c in build_deck(config.get("junzheng", True), config.get("card_counts"))}
         self.deck = list(self.cards.values())          # 末尾是牌堆顶
         self.loc = {c.id: ("deck", None) for c in self.deck}
         self.discard, self.process = [], []
+        self.locked = {}              # 编号 -> 座位：这张手牌不能使用、打出、弃置（黠慧）
+        self.lianzhu = None           # 正在传的连诛牌：(编号, 董白的座位)
+        self.suits_gone = set()       # 本回合进入弃牌堆的花色
         self.known = {}               # 手牌里被别人知道的牌：编号 -> 知道的座位
         self.events, self.step = [], 0
         self.round, self.turn_no = 0, 0
         self.turn_player, self.phase = None, "准备开局"
         self.over = None
         self.ledger = {}              # (甲, 乙) -> [公开敌意, 公开善意]
+        self.watch = Watcher()        # 公开行为的流水账，只记大家都看得到的事
         self.stats = {p.seat: {"造成伤害": 0, "受到伤害": 0, "回复": 0, "出杀": {}, "击杀": []} for p in self.players}
 
     # ---------- 查询 ----------
@@ -196,7 +205,16 @@ class Base:
         return [p for p in ring if p.alive and (include or p is not start)]
 
     def has(self, p, skill):
-        return skill in p.skills
+        """锁定技以外的技能会被封住（铁骑、义绝、厉勇）。"""
+        return skill in p.skills and not (p.t.get("封技") and skill not in LOCKED)
+
+    def free(self, p):
+        """能使用、打出的手牌。"""
+        return [] if p.t.get("禁手牌") else [c for c in p.hand if c.id not in self.locked]
+
+    def mine(self, p):
+        """能弃置的手牌和装备。"""
+        return [c for c in p.hand if c.id not in self.locked] + list(p.equip.values())
 
     def armor(self, p):
         if "armor" in p.equip:
@@ -222,18 +240,26 @@ class Base:
             d += 1
         if "minus" in a.equip and a.equip["minus"].id not in without:
             d -= 1
-        if self.has(a, "马术"):
-            d -= 1
+        d -= self.has(a, "马术") + self.has(a, "义从")
+        if b.hp <= 2 and self.has(b, "义从"):
+            d += 1
         return max(1, d)
 
     def in_range(self, a, b, without=()):
         return a is not b and self.distance(a, b, without) <= self.attack_range(a, without)
 
     def hand_limit(self, p):
-        n = max(0, p.hp)
+        n = max(0, p.max_hp if self.has(p, "英姿·界") else p.hp)
+        n += p.marks.get("上限", 0) + p.t.get("上限", 0)
+        n -= sum(1 for q in self.alive() if q is not p and self.has(q, "乡害"))
         if p.is_lord and self.has(p, "血裔"):
             n += 2 * sum(1 for q in self.alive() if q is not p and q.kingdom == "群")
-        return n
+        return max(0, n)
+
+    def counted(self, p):
+        """算进手牌上限的手牌。"""
+        skip = set(p.t.get("免计", ()))
+        return [c for c in p.hand if c.id not in skip and not (c.color == "black" and self.has(p, "黠慧"))]
 
     def all_cards(self, p):
         return p.hand + list(p.equip.values())
@@ -252,6 +278,19 @@ class Base:
         row = self.ledger.setdefault((a.seat, b.seat), [0, 0])
         row[0] += hostile
         row[1] += kind
+        self.watch.act(self, a, b, h=hostile, k=kind)
+
+    def talk(self, p, d):
+        """公开表态：d 里可以有 text（原话）、claim（自称身份）、doubt / trust（怀疑 / 相信哪些座位）。"""
+        bits = ["自称" + d["claim"]] if d.get("claim") else []
+        bits += ["%s %s" % (w, "、".join(self.P(s).name for s in d[k])) for k, w in (("doubt", "怀疑"), ("trust", "相信")) if d.get(k)]
+        text = "%s 说：“%s”" % (p.name, d["text"]) if d.get("text") else "%s 公开表态" % p.name
+        self.emit("发言", text + ("（%s）" % "；".join(bits) if d.get("text") and bits else "：" + "；".join(bits) if bits else ""), seat=p.seat)
+        if d.get("claim"):
+            self.watch.act(self, p, p, claim=d["claim"])
+        for k, v in (("doubt", -1), ("trust", 1)):
+            for s in d.get(k, ()):
+                self.watch.act(self, p, self.P(s), say=v)
 
     # ---------- 牌的移动 ----------
     def _place(self, c, zone, p=None, as_name=None, bottom=False):
@@ -259,10 +298,14 @@ class Base:
         if oz == "hand":
             self.P(seat).hand.remove(c)
             self.known.pop(c.id, None)
+            self.locked.pop(c.id, None)
         elif oz == "equip":
             del self.P(seat).equip[slot_of(c.name)]
         elif oz == "judge":
             self.P(seat).judge = [x for x in self.P(seat).judge if x[0] is not c]
+        elif oz == "pile":
+            q = self.P(seat)
+            q.pile = {k: [x for x in v if x is not c] for k, v in q.pile.items() if v != [c]}
         else:
             {"deck": self.deck, "discard": self.discard, "process": self.process}[oz].remove(c)
         if zone == "hand":
@@ -272,18 +315,27 @@ class Base:
             p.equip[slot_of(c.name)] = c
         elif zone == "judge":
             p.judge.append([c, as_name or c.name])
+        elif zone == "pile":
+            p.pile.setdefault(as_name, []).append(c)
         elif zone == "deck" and bottom:
             self.deck.insert(0, c)
         else:
             {"deck": self.deck, "discard": self.discard, "process": self.process}[zone].append(c)
+        if zone == "discard":
+            self.suits_gone.add(c.suit)
         self.loc[c.id] = (zone, p.seat if p else None)
 
-    def move(self, cards, zone, p=None, seen=ALL, as_name=None):
-        """挪牌并处理“失去牌时”的技能。seen 是看得到这些牌的座位，ALL 表示公开。"""
+    def move(self, cards, zone, p=None, seen=ALL, as_name=None, how=None):
+        """挪牌并处理“失去牌时”的技能。seen 是看得到这些牌的座位，ALL 表示公开。
+
+        how 说明原因：一次用牌（使用或打出）、"弃"（弃置）、"摸牌"（摸牌阶段）、"开局"，其他不用写。
+        """
         cards = list(cards)
-        lost_hand, lost_equip = [], []
+        lost_hand, lost_equip, lost = [], [], {}
         for c in cards:
             oz, seat = self.loc[c.id]
+            if oz in ("hand", "equip"):
+                lost.setdefault(seat, ([], []))[oz == "equip"].append(c)
             if oz == "hand":
                 q = self.P(seat)
                 if q not in lost_hand:
@@ -309,6 +361,12 @@ class Base:
             if q.alive and not q.hand and self.has(q, "连营"):
                 if (yield from self.may(q, "连营", "失去了最后一张手牌，是否摸一张？")):
                     yield from self.draw(q, 1, "连营")
+        yield from self.after_move(cards, zone, p, how, [(self.P(s), a, b) for s, (a, b) in lost.items()])
+
+    def after_move(self, cards, zone, p, how, lost):
+        """给新技能留的口子，见 skills.py。"""
+        return
+        yield
 
     def top(self, n):
         """从牌堆顶拿 n 张的引用（不移动），不够就洗弃牌堆。"""
@@ -322,16 +380,17 @@ class Base:
             raise GameOver([], "牌堆和弃牌堆都摸空了，平局")
         return self.deck[-n:][::-1] if n else []
 
-    def draw(self, p, n, why=""):
+    def draw(self, p, n, why="", how=None):
         if n <= 0 or not p.alive:
-            return
+            return []
         cards = self.top(n)
-        yield from self.move(cards, "hand", p, seen={p.seat})
         tail = "（%s）" % why if why else ""
         names = "、".join("%s(%d)" % (c.text, c.id) for c in cards)
         self.emit("摸牌", "%s 摸了 %d 张牌%s" % (p.name, n, tail),
                   {p.seat: "你摸了 %d 张牌%s：%s" % (n, tail, names)},
                   "%s 摸了 %d 张牌%s：%s" % (p.name, n, tail, names), seat=p.seat, count=n)
+        yield from self.move(cards, "hand", p, seen={p.seat}, how=how)
+        return cards
 
     def drop(self, p, cards, why=""):
         """公开弃置。"""
@@ -340,7 +399,7 @@ class Base:
             return
         self.emit("弃牌", "%s 弃置了 %s%s" % (p.name, "、".join(c.text for c in cards), "（%s）" % why if why else ""),
                   seat=p.seat, cards=[c.id for c in cards])
-        yield from self.move(cards, "discard")
+        yield from self.move(cards, "discard", how="弃")
 
     def cleanup(self, use):
         """结算完还留在处理区的牌进弃牌堆。"""
@@ -362,8 +421,8 @@ class Base:
         """问要不要发动某个技能或装备效果。"""
         if skill in AUTO_SKILLS and p.auto:
             return True
-        a = yield Req(p.seat, "yesno", "%s：%s" % (skill, prompt),
-                      [opt("yes", "发动" + skill), PASS], skill=skill, **ctx)
+        a = yield Req(p.seat, "yesno", "%s：%s" % (short(skill), prompt),
+                      [opt("yes", "发动" + short(skill)), PASS], skill=skill, **ctx)
         return a["choice"] == "yes"
 
     def ask_target(self, p, why, prompt, seats, optional=True, **ctx):
@@ -384,13 +443,14 @@ class Base:
         a = yield Req(p.seat, "cards", prompt, options, skill=why, **ctx)
         return [self.cards[i] for i in a["cards"]] if a["choice"] == "ok" else None
 
-    def pick_from(self, p, q, why, zones="he", optional=False):
-        """p 从 q 的区域里挑一张：手牌只能盲抽，装备和判定区看得见。返回 (牌, 是否来自手牌)。"""
+    def pick_from(self, p, q, why, zones="he", optional=False, act="拿"):
+        """p 从 q 的区域里挑一张：手牌只能盲抽，装备和判定区看得见。返回 (牌, 是否来自手牌)。act="弃" 表示要弃置它。"""
         options = []
         if "h" in zones and q.hand:
             options.append(opt("hand", "随机抽一张手牌（共 %d 张）" % len(q.hand)))
         if "e" in zones:
-            options += [opt("card:%d" % c.id, "%s %s" % (SLOT_TEXT[s], c.text)) for s, c in sorted(q.equip.items())]
+            options += [opt("card:%d" % c.id, "%s %s" % (SLOT_TEXT[s], c.text)) for s, c in sorted(q.equip.items())
+                        if not (act == "弃" and s == "armor" and p is not q and self.has(q, "奇才·界"))]
         if "j" in zones:
             options += [opt("card:%d" % c.id, "判定区 %s" % n) for c, n in q.judge]
         if not options:
@@ -398,7 +458,7 @@ class Base:
         if len(options) == 1 and not optional:
             choice = options[0]["id"]
         else:
-            a = yield Req(p.seat, "pick", "%s：选择 %s 的一张牌" % (why, q.name), options + ([PASS] if optional else []),
+            a = yield Req(p.seat, "pick", "%s：选择 %s 的一张牌" % (short(why), q.name), options + ([PASS] if optional else []),
                           skill=why, target=q.seat)
             choice = a["choice"]
         if choice == "pass":
@@ -428,6 +488,7 @@ class Base:
         for p in self.players:
             zones += [("hand", p.seat, p.hand), ("equip", p.seat, list(p.equip.values())),
                       ("judge", p.seat, [x[0] for x in p.judge])]
+            zones += [("pile", p.seat, v) for v in p.pile.values()]
         bad = []
         for zone, seat, items in zones:
             for c in items:
@@ -439,7 +500,9 @@ class Base:
         for p in self.players:
             if p.alive and p.hp > p.max_hp:
                 bad.append("%s 体力超上限" % p.name)
-            if p.buried and (p.hand or p.equip or p.judge):
+            if p.alive and p.general and p.max_hp <= 0:
+                bad.append("%s 体力上限到 0 还活着" % p.name)
+            if p.buried and (p.hand or p.equip or p.judge or p.pile):
                 bad.append("%s 阵亡后还有牌" % p.name)
         return bad
 

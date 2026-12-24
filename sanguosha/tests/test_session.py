@@ -33,7 +33,7 @@ def exchange(g, a, b):
     where = {}
     for c in (a, b):
         zone, seat = g.loc[c.id]
-        box = g.P(seat).hand if zone == "hand" else g.deck
+        box = g.P(seat).hand if zone == "hand" else g.deck if zone == "deck" else next(x for x in g.P(seat).pile.values() if c in x)
         where[c.id] = (box, box.index(c))
     (ba, ia), (bb, ib) = where[a.id], where[b.id]
     ba[ia], bb[ib] = b, a
@@ -45,9 +45,9 @@ class TestIsolation(unittest.TestCase):
         """换掉某人不该知道的牌和身份，他的视野必须一个字都不变。"""
         g = s.engine
         for me in g.players:
-            mate = [p for p in g.players if g.mode == "2v2" and p.role == me.role]
-            hidden = [c for p in g.players if p is not me and p not in mate for c in p.hand
-                      if me.seat not in g.known.get(c.id, ())]
+            mate = [p for p in g.players if g.mode != "identity" and g.share and p.role == me.role]
+            hidden = [c for p in g.players if p is not me for k, v in [("", p.hand)] + sorted(p.pile.items()) for c in v
+                      if k != "醇" and not (p in mate and not k) and me.seat not in g.known.get(c.id, ())]
             pool = hidden + g.deck
             if not hidden or len(pool) < 2:
                 continue
@@ -61,8 +61,10 @@ class TestIsolation(unittest.TestCase):
             if len(veiled) >= 2 and not g.over:
                 p, q = rng.sample(veiled, 2)
                 p.role, q.role = q.role, p.role
+                g.watch.cache = None                            # 逼公开印象重新算一遍
                 self.assertEqual(before, dump(s.view(me.seat)))
                 p.role, q.role = q.role, p.role
+                g.watch.cache = None
 
     def test_views_do_not_depend_on_secrets(self):
         for seed in range(24):
@@ -74,11 +76,26 @@ class TestIsolation(unittest.TestCase):
                 if s.engine.phase != "选将" and rng.random() < 0.2:
                     self.check_blind(s, rng)
 
+    def test_new_versions_do_not_leak(self):
+        """新武将和斗地主也一样：扣在武将牌上的、被锁住的、只给一个人看过的，别人都不能知道。"""
+        piles = 0
+        for seed in range(20):
+            rng = random.Random(seed)
+            mode, n = [("doudizhu", 3), ("identity", 8), ("2v2", 4), ("identity", 6)][seed % 4]
+            s = Session.create({"players": NAMES[:n], "seed": "new%d" % seed, "mode": mode, "edition": ["新版", "界限", "混战"][seed % 3]})
+            while s.req:
+                step(s, rng)
+                busy = any(k != "醇" for p in s.engine.players for k in p.pile)
+                piles += busy
+                if s.engine.phase != "选将" and rng.random() < (0.8 if busy else 0.12):
+                    self.check_blind(s, rng)
+        self.assertGreater(piles, 5)
+
     def test_public_log_never_names_hidden_cards(self):
         checked = 0
         for seed in range(30):
             rng = random.Random(seed)
-            s = Session.create({"players": NAMES[:8], "seed": "log%d" % seed})
+            s = Session.create({"players": NAMES[:8], "seed": "log%d" % seed, "edition": ["经典", "新版", "混战"][seed % 3]})
             while s.req:
                 step(s, rng)
             for e in s.engine.events:
@@ -231,7 +248,7 @@ class TestSaves(unittest.TestCase):
 
     def test_config_errors(self):
         for bad, word in (({"players": ["甲"]}, "2 到 10"), ({"players": ["甲", "甲"]}, "重复"), ({"players": "甲"}, "列表"),
-                          ({"roles": [1, 1, 1, 1]}, "roles"), ({"mode": "2v2"}, "四个人"), ({"fixed_generals": {"甲": "周处"}}, "还没有"),
+                          ({"roles": [1, 1, 1, 1]}, "roles"), ({"mode": "2v2"}, "四个人"), ({"fixed_generals": {"甲": "没这个人"}}, "还没有"),
                           ({"choices": 9}, "不够分"), ({"fixed_roles": {"甲": "主公", "乙": "主公"}}, "太多"), ({"me": "路人"}, "不在场")):
             r = handle(dict({"cmd": "new", "save": self.path + "2", "players": NAMES[:8]}, **bad))
             self.assertFalse(r["ok"], bad)
