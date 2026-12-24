@@ -176,11 +176,16 @@ class Engine(Skills, Base):
         self.emit("回合", "—— 第 %d 轮 · %s 的回合 ——" % (self.round, p.name), seat=p.seat)
         skip = set()
         self.s_begin(p)
+        gone = 0
         for step in (self.ph_prepare, self.ph_judge, self.ph_draw, self.ph_play, self.ph_discard, self.ph_end):
+            n = len(self.events)
             yield from step(p, skip)
+            if step == self.ph_discard:             # 弃牌阶段扔掉几张【杀】，大家都看得见
+                gone = sum(self.cards[i].name in SHA for e in self.events[n:] if e["type"] == "弃牌" and e["data"].get("seat") == p.seat
+                           for i in e["data"]["cards"])
             if not p.alive:
                 break
-        self.watch.turn(self, p, "出牌" not in skip)
+        self.watch.turn(self, p, "出牌" not in skip, gone)
         yield from self.s_over(p)
         for q in self.players:
             q.t = {}
@@ -1031,6 +1036,8 @@ class Engine(Skills, Base):
                   seat=p.seat, targets=[q.seat for q in targets], card=name)
         if name in DELAYED:
             q = targets[0] if targets else p
+            if name == "闪电":
+                self.bolts[use.subs[0].id] = p.seat
             self.mark(p, q, 1.5)
             yield from self.move(use.subs, "judge", q, as_name=name, how=use)
             return
@@ -1122,8 +1129,15 @@ class Engine(Skills, Base):
             yield from self.gain(p, q, c, hidden, use.name)
 
     def mark_take(self, p, q, c):
-        if self.loc[c.id][0] == "judge":            # 闪电谁都怕，拆掉它算不上多大的人情
-            self.mark(p, q, 0, 0.4 if any(x is c and n == "闪电" for x, n in q.judge) else 1.5)
+        name = next((n for x, n in q.judge if x is c), None)
+        if name == "闪电":                          # 闪电谁都怕，拆掉它算不上多大的人情
+            line = [r.seat for r in self.order(q)[1:3]]
+            deep = 0.1 if p.seat in line[:1] else 0.25 if p.seat in line else 0.5       # 下一个就劈到自己，拆它多半是自保
+            if self.bolts.get(c.id) == q.seat:      # 人家自己挂的，本来就不怕
+                deep = min(deep, 0.15)
+            self.mark(p, q, 0, 0.4, face=1.2, deep=deep)
+        elif name:
+            self.mark(p, q, 0, 1.5 if name == "乐不思蜀" else 1.2)
         else:
             self.mark(p, q, 1)
 

@@ -99,13 +99,22 @@ def ask(view):
     return "\n".join(out)
 
 
-def guess(rows, name):
+def tempers(table, style):
+    out = ["现成的性子（可以叠几个，写法见 README 的 tempers）："]
+    out += ["%s：%s" % (n, "、".join("%s %.2g" % x for x in d.items())) for n, d in table.items()]
+    return "\n".join(out + ["没写到的旋钮用默认值：" + "、".join("%s %.2g" % x for x in style.items())])
+
+
+def guess(rows, name, me=None):
     """身份推理表。"""
     out = ["【只给%s看 · 按公开信息推的身份】" % name]
     for r in rows:
         odds = "　".join("%s %d%%" % (k, round(100 * x)) for k, x in sorted(r["odds"].items(), key=lambda t: -t[1]))
         out.append("%d号 %s【%s】　%s" % (r["seat"], r["name"], r["general"], odds))
         out += ["　· " + w for w in r["why"]]
+    if me:
+        out.append("\n旁观者眼里的你：" + "　".join("%s %d%%" % (k, round(100 * x)) for k, x in sorted(me["odds"].items(), key=lambda t: -t[1])))
+        out += ["　· " + w for w in me["why"]]
     out.append("这是按出牌行为算的倾向，不是答案。会演的人照样骗得过它。")
     return "\n".join(out)
 

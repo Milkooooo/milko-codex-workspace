@@ -49,6 +49,8 @@ def build_view(g, seat, req=None):
                       "locked": [c.id for c in me.hand if c.id in g.locked],
                       "pile": {k: [c.to_dict() for c in v] for k, v in sorted(me.pile.items())},
                       "experience": (g.cfg.get("experience") or {}).get(me.name, {}),
+                      "bonds": dict((g.cfg.get("bonds") or {}).get(me.name, {})),
+                      "hunches": [dict(h) for h in g.hunches.get(seat, ())],
                       "skill_text": {s: SKILL_TEXT[s] for s in me.skills},
                       "skill_later": {r: SKILL_TEXT[r] for s in me.skills for r in RELATED.get(s, ())},
                       "attack_range": g.attack_range(me),

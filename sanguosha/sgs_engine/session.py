@@ -101,6 +101,7 @@ def check_config(cfg):
     if cfg.setdefault("pace", "ask") not in ("ask", "turn"):
         raise SgsError("pace 只能是 ask（轮到你才停）或 turn（每个人的回合结束都停一下）")
     cfg.setdefault("table_talk", True)
+    check_minds(cfg, names)
     gens = cfg.get("fixed_generals") or {}
     unknown = [g for g in list(pool) + list(gens.values()) if g not in GENERALS]
     if unknown:
@@ -125,6 +126,25 @@ def check_config(cfg):
     if free < want:
         raise SgsError("武将不够分：这样开局要 %d 名，池子里只有 %d 名。把 choices 调小，或换人多的版本" % (want, free))
     return cfg
+
+
+def check_minds(cfg, names):
+    """性子、旋钮、交情：写错字就直接说，别悄悄不起作用。"""
+    for key in ("tempers", "styles", "bonds"):
+        table = cfg.get(key) or {}
+        if not isinstance(table, dict) or any(n not in names for n in table):
+            raise SgsError("%s 要写成 {名字: ...}，名字得是在场的人" % key)
+    for n, t in (cfg.get("tempers") or {}).items():
+        odd = [x for x in ([t] if isinstance(t, str) else t) if x not in bot.TEMPERS]
+        if odd:
+            raise SgsError("没有这种性子：%s。现成的有：%s" % ("、".join(map(str, odd)), "、".join(bot.TEMPERS)))
+    for n, t in (cfg.get("styles") or {}).items():
+        odd = [k for k, x in t.items() if k not in bot.STYLE or not isinstance(x, (int, float)) or not 0 <= x <= 1]
+        if odd:
+            raise SgsError("%s 的旋钮不对：%s。旋钮有 %s，都是 0 到 1" % (n, "、".join(odd), "、".join(bot.STYLE)))
+    for n, t in (cfg.get("bonds") or {}).items():
+        if any(k not in names or k == n or not isinstance(x, (int, float)) or not -1 <= x <= 1 for k, x in t.items()):
+            raise SgsError("%s 的交情写成 {别人的名字: -1 到 1}，正数是亲近，负数是不对付" % n)
 
 
 class Session:
@@ -174,6 +194,8 @@ class Session:
                 self._auto(*row["auto"])
             elif "say" in row:
                 self._say(*row["say"])
+            elif "hunch" in row:
+                self._hunch(*row["hunch"])
             else:
                 if self.req is None or self.req.seat != row["s"]:
                     raise SgsError("存档接不上：第 %d 步对不上。多半是局中改过规则代码" % (self.engine.step + 1))
@@ -205,7 +227,65 @@ class Session:
         self.engine.talk(self.engine.P(seat), d)
         self.inputs.append({"say": [seat, d]})
 
+    def _hunch(self, seat, d):
+        mine = self.engine.hunches.setdefault(seat, [])
+        mine[:] = [h for h in mine if h["about"] != d["about"]] + [d]      # 对同一个人只留最新的一条
+        self.thoughts.append({"after_event": len(self.engine.events), "name": self.engine.P(seat).name,
+                              "notes": {"想法": "总觉得 %s 像%s：%s" % (self.engine.P(d["about"]).name, d["lean"], d["why"])}})
+        self.inputs.append({"hunch": [seat, d]})
+
     # ---------- 使用者操作 ----------
+    def public_fact(self, because, who=None):
+        """把“第几条战报”或战报里的一段原文，换成那条战报的公开文字。who 是必须出现在里面的名字。"""
+        rows = self.engine.events
+        if isinstance(because, int) or str(because).isdigit():
+            n = int(because)
+            hit = rows[n - 1] if 1 <= n <= len(rows) else None
+        else:
+            text = str(because).strip()
+            hit = next((e for e in reversed(rows) if text and text in e["text"] and (who is None or who in e["text"])), None)
+        if hit is None or who is not None and who not in hit["text"]:
+            return None
+        turn = next((a["round"] for a in self.engine.watch.acts if a["n"] in (hit["n"], hit["n"] - 1)), None)
+        return ("第 %d 轮 " % turn if turn else "") + hit["text"][:90]
+
+    def hunch(self, seat, d):
+        """给一个托管的人补一条直觉。必须拿一条公开战报当依据，力度有上限，压不过明摆着的事实。"""
+        if self.engine.mode != "identity":
+            raise SgsError("这个玩法身份是公开的，不用猜")
+        if self.finished():
+            raise SgsError("牌局已经结束了")
+        p, q = self.engine.P(seat), self.engine.P(self.seat_of(d.get("about")))
+        if self.control[seat] != "bot":
+            raise SgsError("%s 由外面回答，不用补直觉" % p.name)
+        if not p.alive or not q.alive or q.revealed or p is q:
+            raise SgsError("只能是活着的人，去猜另一个活着、还没亮身份的人")
+        if d.get("lean") not in ROLE_NAMES[1:]:
+            raise SgsError("lean（觉得他像什么）只能是忠臣、反贼或内奸")
+        if sum(h["round"] == self.engine.round and h["about"] != q.seat for h in self.engine.hunches.get(seat, ())) >= 2:
+            raise SgsError("%s 这一轮已经有两条直觉了，下一轮再说" % p.name)
+        text = str(d.get("because") or "").strip()
+        why = self.public_fact(text, q.name) if text.isdigit() or len(text) >= 4 else None      # 光写个名字不算依据
+        if not why:
+            raise SgsError("because 要写一条提到 %s 的公开战报（抄一段原文，或写第几条）。没有依据的直觉不收" % q.name)
+        try:
+            force = float(d.get("strength", 0.6))
+        except (TypeError, ValueError):
+            force = -1
+        if not 0 < force <= 1:
+            raise SgsError("strength（多强烈）要在 0 到 1 之间")
+        if self.control[q.seat] == "manual":        # 真人的底牌外面的人知道，猜他时说话份量减半
+            force /= 2
+        self._hunch(seat, {"about": q.seat, "lean": d["lean"], "strength": round(force, 2), "round": self.engine.round, "why": why})
+
+    def style_of(self, seat):
+        """这个座位的旋钮：没交代性格的按名字给一套，写了性子的按性子，单独写的旋钮最优先。"""
+        name = self.engine.P(seat).name
+        kinds, own = (self.cfg.get("tempers") or {}).get(name), (self.cfg.get("styles") or {}).get(name)
+        if not kinds and not own:
+            return bot.born_with(name)
+        return dict(bot.temper(kinds or []), **(own or {}))
+
     def stance(self, d, strict=True):
         """整理一次公开表态，名字换成座位号。strict 为假时，提到已经阵亡的人就当没说。"""
         if not isinstance(d, dict):
@@ -226,6 +306,12 @@ class Session:
             seats = [s for s in seats if s not in gone]
             if seats:
                 out[k] = seats
+        if d.get("because") and ("doubt" in out or "trust" in out):
+            why = self.public_fact(d["because"])
+            if why:
+                out["why"] = why
+            elif strict:
+                raise SgsError("because 要是一条公开战报：抄一段原文，或写第几条")
         if not out and not strict:
             return None
         if not out:
@@ -264,6 +350,8 @@ class Session:
     def watching(self):
         """手动操作的人都阵亡了，只剩旁观。"""
         seats = [p for p in self.engine.players if self.control[p.seat] == "manual"]
+        if self.req is not None and not self.resting() and self.control[self.req.seat] == "manual":
+            return False                # 人没了，但还有一个阵亡时发动的技能等他选
         return bool(seats) and not any(p.alive for p in seats) and not self.finished()
 
     def use_brains(self, table):
@@ -321,7 +409,7 @@ class Session:
             if brain:
                 ok, notes, words = self._think(seat, brain, view)
             else:
-                style = (self.cfg.get("styles") or {}).get(self.engine.P(seat).name)
+                style = self.style_of(seat)
                 ok, err = self.req.normalize(bot.decide(view, self.bot_rng, style))
                 if err:
                     ok = bot.any_legal(self.req, self.bot_rng)
@@ -330,7 +418,8 @@ class Session:
                         self.pondered = self.engine.turn_no
                         notes = {"想法": bot.thought(view, style)}
                     if ok["choice"] == "end":
-                        words = bot.speak(view, self.bot_rng, style)
+                        view["events"] = visible_events(self.engine, seat)
+                        words = self.stance(bot.speak(view, self.bot_rng, style) or {}, strict=False)
             # 只有自己出牌阶段说的话才算数：在响应环节开口，等于告诉大家他刚被问过
             if words and talk and self.req.kind == "play":
                 self._say(seat, words)

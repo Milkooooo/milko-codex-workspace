@@ -6,6 +6,8 @@
 2. 身份有名额。把剩下的身份在没翻牌的人里全部排一遍，看每种排法有多说得通，所以“三个人都像忠臣，
    但只剩一个忠臣”会自动变成互相挤名额。自己知道自己是什么，先把自己那份扣掉。
 3. 每个人推理的本事不同：想得浅的只看表面，多疑的不信示好和口头表态，记仇的会把私怨算进去。
+   想得深的会替对方设身处地：他拆闪电是不是怕劈到自己？2 号位不跳是不是在等同伙？他没打主公，是不想打还是没牌？
+4. 外面可以给某个人补一条“直觉”（hunch）。它只能推一把，压不过明摆着的事实。
 """
 import hashlib
 import math
@@ -26,6 +28,11 @@ LEAN = {
     "华佗": -0.7, "孙尚香": -0.4, "大乔": -0.2, "郭嘉": -0.3, "荀彧": -0.4, "刘备": -0.3, "诸葛亮": -0.2, "步练师": -0.4, "向宠": -0.4,
     "伊籍": -0.4, "顾雍": -0.3, "虞翻": -0.2, "曹叡": -0.2, "李典": -0.2, "华雄": -0.1, "羊祜": -0.2, "庞统": -0.2, "小乔": -0.3,
 }
+
+
+def insight(deep):
+    """推理的旋钮换算成“看透几分”：0.3 以下只看表面，0.7 以上全看透。"""
+    return max(0.0, min(1.0, (deep - 0.3) / 0.4))
 
 
 def lean(general):
@@ -125,11 +132,13 @@ class Watcher:
             return {q.role: 1.0}
         return {r: round(x, 2) for r, x in self.reads(g)[q.seat].items()}
 
-    def act(self, g, a, b, h=0, k=0, say=0, claim=None, force=False):
+    def act(self, g, a, b, h=0, k=0, say=0, claim=None, force=False, face=None, deep=None):
         if g.mode != "identity" or (a and a.seat in self.shut and b.seat in self.shut and not force) or a is None or (a is b and not claim):
             return
         row = {"n": len(g.events), "round": g.round, "turn": g.turn_no, "from": a.seat, "to": b.seat,
                "h": round(h, 2), "k": round(k, 2), "read": self.look(g, b)}
+        if face is not None:
+            row.update(face=face, deep=deep)
         if say:
             row["say"] = say
         if claim:
@@ -141,21 +150,24 @@ class Watcher:
             weigh(self._score(g, a), row, self.kind)
         self.cache = None
 
-    def turn(self, g, p, played):
+    def turn(self, g, p, played, gone=0):
         """一个回合结束：他有机会动手的话，记一笔动没动过主公。"""
         if g.mode != "identity" or not p.alive or not g.round:
             return
         lord = next((q.seat for q in g.players if q.is_lord), None)
         mine = [x for x in self.acts if x["turn"] == g.turn_no and x["from"] == p.seat]
+        near = bool(lord) and p.seat != lord and g.in_range(p, g.P(lord))
         row = {"round": g.round, "seat": p.seat, "played": bool(played), "acted": any(x["h"] or x["k"] for x in mine),
-               "hit_lord": any(x["h"] and x["to"] == lord for x in mine)}
+               "hit_lord": any(x["h"] and x["to"] == lord for x in mine),
+               "swung": near and any(x["h"] >= 0.8 and x["to"] != lord for x in mine),       # 够得着主公，却把刀砍向别人
+               "dropped": gone if near else 0}                                                  # 够得着主公，却把【杀】弃了
         self.turns.append(row)
         if not p.revealed:
             idle(self._score(g, p), row)
             self.cache = None
 
 
-def weigh(score, act, kinds, trust=0.5, cap=1.5):
+def weigh(score, act, kinds, trust=0.5, cap=1.5, see=0.6):
     """把一个动作记到动手的人头上。kinds 累计他对主公的示好：好话说多了不值钱，所以封顶。"""
     read = act["read"]
     want = {r: sum(p * SIDE[r].get(x, 0.0) for x, p in read.items()) for r in ROLES}
@@ -171,7 +183,7 @@ def weigh(score, act, kinds, trust=0.5, cap=1.5):
         for r in ROLES:
             score[r] -= 0.95 * act["h"] * want[r]
     if act["k"]:
-        amount = act["k"]
+        amount = act["k"] if "face" not in act else act["face"] * (1 - insight(see)) + act["deep"] * insight(see)
         if "主公" in read:
             old = kinds.get(act["from"], 0.0)
             kinds[act["from"]] = old + amount
@@ -180,12 +192,23 @@ def weigh(score, act, kinds, trust=0.5, cap=1.5):
             score[r] += 0.8 * amount * want[r]
 
 
-def idle(score, turn, faith=1.0):
-    """有机会出牌却没碰主公，反贼的可能性小一点。第一轮不算数：真反贼也常常先藏着。"""
-    if turn["played"] and not turn["hit_lord"]:
-        score["反贼"] -= faith * (0.05 if turn["round"] <= 1 else 0.16)
-        if not turn["acted"] and turn["round"] > 1:
-            score["内奸"] += 0.08 * faith
+def idle(score, turn, faith=1.0, see=0.6):
+    """有机会出牌却没碰主公，反贼的可能性小一点。
+
+    只看表面的人：没打主公就是好人。想得深的人会问他有没有机会：第一轮不算数，2、3 号位先藏着很正常，
+    手里没刀更怪不着他；够得着主公却把【杀】弃掉，或者拿刀去砍别人，才说明问题。
+    """
+    if not turn["played"] or turn["hit_lord"]:
+        return
+    first = turn["round"] <= 1
+    face = 0.05 if first else 0.16
+    chance = 0.3 if turn.get("dropped") else 0.2 if turn.get("swung") else 0.03
+    if first:
+        chance *= 0.15 if turn["seat"] in (2, 3) else 0.4
+    n = insight(see)
+    score["反贼"] -= faith * (face * (1 - n) + chance * n)
+    if not turn["acted"] and not first:
+        score["内奸"] += 0.08 * faith
 
 
 def steady(*parts):
@@ -213,20 +236,35 @@ def infer(view, style):
         for r in ROLES:         # 想得越浅，越容易凭感觉看走眼
             score[s][r] += (steady("看走眼", view["me"]["name"], p["name"], p["general"], r) - 0.5) * 1.6 * (1.0 - deep)
     trust = max(0.0, 1.0 - doubt)
+    stiff = 0.7 * style.get("固执", 0.2)
     for a in view.get("acts") or legacy_acts(view):
         s = a["from"]
         if s not in score:
             continue
         if deep < 0.35 and a.get("forced"):
             continue            # 想得浅的人看不出“明明可以认输”这层意思
-        weigh(score[s], a, kinds, trust, cap=(0.6 + 1.4 * trust) * faith[s])
+        was = dict(score[s])
+        weigh(score[s], a, kinds, trust, (0.6 + 1.4 * trust) * faith[s], deep)
+        first = was["忠臣"] - was["反贼"]
+        turned = score[s]["忠臣"] - score[s]["反贼"] - first
+        if abs(first) > 0.5 and first * turned < 0:         # 和已有的印象对着干的证据，越固执越听不进去
+            for r in ROLES:
+                score[s][r] = was[r] + (score[s][r] - was[r]) * (1.0 - stiff)
     for t in view.get("turns", ()):
         if t["seat"] in score:
-            idle(score[t["seat"]], t, faith[t["seat"]] * (0.4 + trust))
+            idle(score[t["seat"]], t, faith[t["seat"]] * (0.4 + trust), deep)
+    for h in view["me"].get("hunches") or ():
+        if h["about"] in score:         # 直觉会过期，越久越淡
+            score[h["about"]][h["lean"]] += h["strength"] * max(0.3, 1.0 - 0.15 * (view["round"] - h["round"]))
     left = dict(view["role_left"])
     if view["me"]["alive"] and view["me"]["role"] in left:
         left[view["me"]["role"]] -= 1
     out = posterior(score, left if deep >= 0.35 else {})
+    herd, crowd = 0.9 * max(0.0, style.get("从众", 0.3) - 0.3), view.get("public_read") or {}
+    if herd:                            # 耳根子软的人，大家怎么看他就怎么看
+        for s in out:
+            if str(s) in crowd:
+                out[s] = {r: (1 - herd) * out[s][r] + herd * crowd[str(s)].get(r, 0.0) for r in ROLES}
     for s, r in known.items():
         out[s] = {r: 1.0}
     out.pop(me, None)
@@ -240,4 +278,4 @@ def legacy_acts(view):
             for r in view.get("ledger", ()) if role.get(r["to"]) in SIDE]
 
 
-__all__ = ["ROLES", "SIDE", "Watcher", "infer", "lean", "posterior", "steady"]
+__all__ = ["ROLES", "SIDE", "Watcher", "infer", "insight", "lean", "posterior", "steady"]

@@ -189,6 +189,8 @@ class Base:
         self.over = None
         self.ledger = {}              # (甲, 乙) -> [公开敌意, 公开善意]
         self.watch = Watcher()        # 公开行为的流水账，只记大家都看得到的事
+        self.bolts = {}               # 闪电的牌编号 -> 是谁挂的
+        self.hunches = {}             # 座位 -> 外面替他补的直觉，只有本人看得到
         self.stats = {p.seat: {"造成伤害": 0, "受到伤害": 0, "回复": 0, "出杀": {}, "击杀": []} for p in self.players}
 
     # ---------- 查询 ----------
@@ -271,19 +273,24 @@ class Base:
         self.events.append({"n": len(self.events) + 1, "step": self.step, "type": kind, "text": public,
                             "private": private, "full": full or public, "data": data})
 
-    def mark(self, a, b, hostile=0, kind=0):
-        """公开行为账：谁对谁做过敌对或帮忙的事。只记所有人都看得到的行为。"""
+    def mark(self, a, b, hostile=0, kind=0, **depth):
+        """公开行为账：谁对谁做过敌对或帮忙的事。只记所有人都看得到的行为。
+
+        depth 可以带 face / deep：同一件好事，只看表面值多少、想深一层值多少。
+        """
         if a is None or a is b:
             return
         row = self.ledger.setdefault((a.seat, b.seat), [0, 0])
         row[0] += hostile
         row[1] += kind
-        self.watch.act(self, a, b, h=hostile, k=kind)
+        self.watch.act(self, a, b, h=hostile, k=kind, **depth)
 
     def talk(self, p, d):
         """公开表态：d 里可以有 text（原话）、claim（自称身份）、doubt / trust（怀疑 / 相信哪些座位）。"""
         bits = ["自称" + d["claim"]] if d.get("claim") else []
         bits += ["%s %s" % (w, "、".join(self.P(s).name for s in d[k])) for k, w in (("doubt", "怀疑"), ("trust", "相信")) if d.get(k)]
+        if d.get("why"):
+            bits.append("理由：" + d["why"])
         text = "%s 说：“%s”" % (p.name, d["text"]) if d.get("text") else "%s 公开表态" % p.name
         self.emit("发言", text + ("（%s）" % "；".join(bits) if d.get("text") and bits else "：" + "；".join(bits) if bits else ""), seat=p.seat)
         if d.get("claim"):

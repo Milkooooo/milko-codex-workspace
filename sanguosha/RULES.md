@@ -1,6 +1,6 @@
 # 规则
 
-程序版本 2.0.0。这份文件由 tools/build.py 生成，和程序实际执行的一致，也可以用 `python3 sgs.py rules 名字` 随时查。
+程序版本 2.1.0。这份文件由 tools/build.py 生成，和程序实际执行的一致，也可以用 `python3 sgs.py rules 名字` 随时查。
 
 ## 三国杀有哪些版本
 

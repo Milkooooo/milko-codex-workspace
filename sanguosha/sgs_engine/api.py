@@ -10,10 +10,10 @@ from .generals import EDITIONS, GENERALS, SKILL_TEXT, general_info, short
 from .session import Session, SgsError, digest, memories, rules_fingerprint
 from .views import visible_events
 
-VERSION = "2.0.0"
+VERSION = "2.1.0"
 CONFIG_KEYS = ("players", "mode", "teams", "roles", "fixed_roles", "fixed_generals", "pool", "choices", "free_pick", "random_seats",
                "seed", "manual", "auto", "junzheng", "balance_2v2", "styles", "edition", "landlord", "share_hands",
-               "seat4_extra", "card_counts", "pace", "table_talk")
+               "seat4_extra", "card_counts", "pace", "table_talk", "tempers", "bonds")
 
 
 def packet(s, seat, notice=None, last=None):
@@ -109,9 +109,9 @@ def c_act(cmd):
     if answers == [None]:
         raise SgsError("要写 answer")
     _brains(s, cmd)
-    done, notice = 0, None
+    done, notice, turn = 0, None, s.engine.turn_no
     for a in answers:
-        if done and (s.req is None or s.req.seat != seat or s.req.kind != "play"):
+        if done and (s.req is None or s.req.seat != seat or s.req.kind != "play" or s.engine.turn_no != turn):
             notice = "连续操作做了 %d 步就停下：局面有变化，需要重新决定" % done
             break
         try:
@@ -147,10 +147,21 @@ def c_say(cmd):
         raise SgsError("旁观者不能发言")
     if s.control[seat] != "manual":
         raise SgsError("%s 由程序托管，公开表态由它自己的大脑决定，不能替它说" % s.engine.P(seat).name)
-    s.say(seat, {k: cmd[k] for k in ("text", "claim", "doubt", "trust") if k in cmd})
+    s.say(seat, {k: cmd[k] for k in ("text", "claim", "doubt", "trust", "because") if k in cmd})
     out = packet(s, seat)
     s.save()
     return out
+
+
+def c_hunch(cmd):
+    """替一个托管的人补一条直觉。只回一句“记下了”，不透露他听没听、本来怎么想。"""
+    s = Session.load(_need_file(cmd))
+    seat = _seat(s, cmd)
+    if not seat or cmd.get("seat") in (None, ""):
+        raise SgsError("要写 seat：是谁的直觉")
+    s.hunch(seat, cmd)
+    s.save()
+    return {"ok": True, "text": "记下了。听不听、听几分，由 %s 自己的性子决定，赛后复盘能看到" % s.engine.P(seat).name}
 
 
 def c_guess(cmd):
@@ -164,7 +175,8 @@ def c_guess(cmd):
     v = s.view(seat)
     v["events"] = visible_events(s.engine, seat)
     rows = bot.guess(v)
-    return {"ok": True, "guess": rows, "text": render.guess(rows, s.engine.P(seat).name)}
+    me = bot.image(v)
+    return {"ok": True, "guess": rows, "me": me, "text": render.guess(rows, s.engine.P(seat).name, me)}
 
 
 def _past(folder, name):
@@ -268,6 +280,8 @@ def c_rules(cmd):
         return {"ok": True, "text": rulebook.overview()}
     if name in ("桌规", "争议"):
         return {"ok": True, "text": rulebook.DISPUTES}
+    if name in ("性子", "性格"):
+        return {"ok": True, "tempers": bot.TEMPERS, "text": render.tempers(bot.TEMPERS, bot.STYLE)}
     if name in ("来源", "出处"):
         return {"ok": True, "text": rulebook.SOURCES}
     if name in rulebook.MODES or name in rulebook.MODE_IDS:
@@ -297,7 +311,7 @@ def c_rules(cmd):
 
 
 COMMANDS = {"new": c_new, "view": c_view, "act": c_act, "run": c_run, "pending": c_pending, "control": c_control, "undo": c_undo,
-            "abort": c_abort, "replay": c_replay, "check": c_check, "rules": c_rules, "say": c_say, "guess": c_guess, "archive": c_archive}
+            "abort": c_abort, "replay": c_replay, "check": c_check, "rules": c_rules, "say": c_say, "guess": c_guess, "hunch": c_hunch, "archive": c_archive}
 
 
 def handle(cmd):

@@ -3,6 +3,8 @@
 它不认识任何具体人物，也没有预设人设。每个座位可以用几个 0 到 1 的旋钮微调（见 STYLE）。
 身份推理在 reason.py，这里负责把“我觉得谁是什么”变成打法：反贼可以强攻也可以潜伏装忠，内奸会控场，忠臣有明有暗。
 """
+import math
+
 from .cards import DELAYED, SHA, WEAPONS, slot_of
 from .generals import short
 from .reason import ROLES, infer, lean, steady, weigh
@@ -15,6 +17,23 @@ STYLE = {
     "多疑": 0.4,    # 越高越不信示好和口头表态
     "记仇": 0.3,    # 越高越容易把私怨带进判断
     "伪装": 0.5,    # 越高越爱藏身份、演另一边的人
+    "固执": 0.2,    # 越高越守着第一印象，后来的反证听不进去
+    "从众": 0.3,    # 高过 0.3 就开始跟着桌上的风向走，自己少想
+}
+# 现成的性子。可以叠几个，同一个旋钮取平均；没写到的旋钮用默认值
+TEMPERS = {
+    "直肠子": {"推理": 0.4, "伪装": 0.05, "激进": 0.8, "多疑": 0.2},
+    "老狐狸": {"推理": 0.95, "多疑": 0.7, "伪装": 0.9, "激进": 0.4, "从众": 0.0},
+    "稳重": {"推理": 0.8, "激进": 0.3, "留牌": 0.7, "随性": 0.1},
+    "冷静": {"推理": 0.9, "随性": 0.05, "记仇": 0.0, "从众": 0.0},
+    "莽撞": {"推理": 0.2, "激进": 0.95, "留牌": 0.2, "随性": 0.5},
+    "天真": {"推理": 0.3, "多疑": 0.05, "伪装": 0.15, "从众": 0.6},
+    "多疑": {"多疑": 0.95, "激进": 0.45},
+    "记仇": {"记仇": 0.95, "固执": 0.6},
+    "倔": {"固执": 0.95, "从众": 0.0},
+    "随大流": {"从众": 0.9, "固执": 0.1, "激进": 0.4},
+    "戏精": {"伪装": 0.95, "随性": 0.5, "激进": 0.6},
+    "乐子人": {"随性": 0.85, "激进": 0.65, "记仇": 0.5},
 }
 
 KEEP = {"桃": 9, "无懈可击": 6.5, "闪": 6, "酒": 5, "无中生有": 8, "顺手牵羊": 6, "过河拆桥": 5.5, "乐不思蜀": 6.5,
@@ -24,12 +43,35 @@ GEAR = {"诸葛连弩": 5, "青釭剑": 6, "麒麟弓": 5, "贯石斧": 6, "寒�
         "方天画戟": 4.5, "朱雀羽扇": 5, "雌雄双股剑": 5, "八卦阵": 8, "仁王盾": 8, "白银狮子": 5, "藤甲": 5.5}
 
 
+def temper(names, base=None):
+    """几个性子合成一套旋钮。"""
+    names = [names] if isinstance(names, str) else list(names)
+    out = dict(base or {})
+    for k in STYLE:
+        got = [TEMPERS[n][k] for n in names if k in TEMPERS[n]]
+        if got:
+            out[k] = sum(got) / len(got)
+    return out
+
+
+def born_with(name):
+    """没人交代性格时，按名字固定给一套偏向：同一个人每局一样，不同的人不一样。"""
+    return {k: round(STYLE[k] + (steady("性子", name, k) - 0.5) * 0.44, 2) for k in STYLE if k != "从众"}
+
+
 def full_style(style):
     out = dict(STYLE)
     for k, v in (style or {}).items():
         if k in out:
             out[k] = max(0.0, min(1.0, float(v)))
     return out
+
+
+def power(p):
+    """一个人还有多少本钱，只看公开的东西。"""
+    gear = p["equips"]
+    w = p["hp"] + 0.4 * min(6, p["hand_count"]) + 0.8 * ("防具" in gear) + 0.5 * ("武器" in gear)
+    return max(0.5, w - 0.5 * len([c for c in p["judge_zone"] if c.get("acts_as") != "闪电"]))
 
 
 class Mind:
@@ -65,7 +107,7 @@ class Mind:
         prior = {r: pool[r] / n for r in ROLES}
         base = self.lean_to(role, prior, left)
         care = min(1.0, 0.18 + 0.1 * v["round"] + 0.3 * (self.bold - 0.5))     # 没证据时，前几轮先别急着下手
-        out = {self.seat: 1.0}
+        out, bonds = {self.seat: 1.0}, self.me.get("bonds") or {}
         for s, p in self.pl.items():
             if s == self.seat or not p["alive"]:
                 continue
@@ -75,6 +117,8 @@ class Mind:
                 x += self.grudge(s)
             if role in ("主公", "忠臣") and p["hp"] <= 1 and self.read[s].get("忠臣", 0) > 0.35 and not p["role"]:
                 x = max(x, -0.1)            # 可能误杀忠臣，收手
+            if not p["role"]:           # 交情只在拿不准的时候起作用：看清楚了就不讲情面
+                x += 0.4 * bonds.get(p["name"], 0.0) * (1.0 - min(1.0, abs(x)))
             out[s] = max(-1.0, min(1.0, x))
         if self.hiding:
             self.disguise(out, prior)
@@ -88,16 +132,29 @@ class Mind:
         if role == "反贼":
             return bad - good - 0.3 * spy
         alive = sum(p["alive"] for p in self.pl.values())
-        rebels, loyal = left["反贼"], left["忠臣"]
-        weak = self.pl[self.lord]["hp"] <= 2
+        rebels = left["反贼"]
         if alive == 2:
             return -1.0
         if odds.get("主公"):
             return 0.75 if rebels else 0.35
         if not rebels:
             return -0.8
-        tilt = max(-0.8, min(1.0, 0.5 * (rebels - loyal - 1) + 0.35 + 0.4 * weak))     # 哪边弱就帮哪边
+        tilt = self.balance()           # 哪边弱就帮哪边
         return tilt * (good - bad) - 0.25 * spy
+
+    def balance(self):
+        """内奸看两边的真实本钱，不只数人头：血、手牌、防具都算。正数是反贼占上风，该帮主公；负数该压忠臣。"""
+        camp = {"反贼": 0.1, "忠臣": 0.1}
+        for s, p in self.pl.items():
+            if s == self.seat or not p["alive"]:
+                continue
+            w = power(p)
+            if s == self.lord:
+                camp["忠臣"] += 1.2 * w
+            for r in ("反贼", "忠臣"):
+                camp[r] += w * self.read.get(s, {}).get(r, 0.0)
+        danger = max(0.0, 3.5 - self.pl[self.lord]["hp"] - 0.3 * self.pl[self.lord]["hand_count"])
+        return max(-0.9, min(1.0, 1.3 * math.log(camp["反贼"] / camp["忠臣"]) + 0.35 + 0.3 * danger))
 
     def grudge(self, s):
         net = sum(r["friendly"] - r["hostile"] for r in self.v["ledger"] if r["from"] == s and r["to"] == self.seat)
@@ -122,8 +179,13 @@ class Mind:
             self.hiding = not blown and not ripe
             self.plan = "潜伏装忠，先不碰主公" if self.hiding else "身份藏不住了，翻脸" if blown else "时机到了，收网"
         elif role == "内奸":
+            tilt = self.balance()
             if left["反贼"] == 0:
                 self.plan = "清掉忠臣，留主公单挑"
+            elif tilt < -0.25:
+                self.plan = "反贼快不行了，掉头压忠臣"
+            elif tilt > 0.6 and v["round"] > 1:
+                self.plan = "主公要撑不住，先帮主公"
             else:
                 self.plan = "装忠臣，压着强的一边" if u > 0.4 else "少出头，两边都别倒太快"
         elif role == "忠臣":
@@ -152,6 +214,8 @@ class Mind:
         if margin is None:
             margin = 0.35 - 0.3 * self.bold
             margin += 0.1 * (self.plan in ("先看清楚再站队", "少出头，两边都别倒太快"))
+            if self.turn and self.v["round"] >= 2 and self.v["phase"] == "出牌阶段" and _over(self) > 0:
+                margin *= 0.5           # 反正要弃牌，有几分怀疑就先打出去
         return s != self.seat and self.att.get(s, 0) < -margin
 
     def friend(self, s):
@@ -1043,34 +1107,48 @@ def _new_skill(m, oid, o, a, ids, foes, pals, over, hp):
 
 
 # ================= 说出来的和心里想的 =================
+def clues(view, s, see=1.0, trust=0.6):
+    """某个人做过的事里，最能说明他身份的几件。返回 [(份量, 偏忠还是偏反, 轮次, 战报原文, 是不是本可以不接招, 战报编号)]。"""
+    names = {p["seat"]: p["name"] for p in view["players"]}
+    events = {e["n"]: e["text"] for e in view.get("events", ())}
+    rows, kinds = [], {}
+    for a in view.get("acts", ()):
+        if a["from"] != s:
+            continue
+        one = {r: 0.0 for r in ROLES}
+        weigh(one, a, kinds, trust, see=see)
+        tilt = one["忠臣"] - one["反贼"]
+        near = [n for n in (a["n"], a["n"] + 1, a["n"] - 1) if n in events and names[s] in events[n]]
+        n = next((n for n in near if names[a["to"]] in events[n]), near[0] if near else None)
+        if n and not (see < 0.35 and a.get("forced")):
+            rows.append((abs(tilt), "偏忠" if tilt > 0 else "偏反", a["round"], events[n], bool(a.get("forced")), n))
+    return sorted(rows, key=lambda x: -x[0])
+
+
+def _why(view, s):
+    top, seen = [], set()
+    for w, side, rnd, text, forced, _n in clues(view, s):
+        if w < 0.15 or text in seen or len(top) == 3:
+            continue
+        seen.add(text)
+        top.append("第 %d 轮：%s（%s%s）" % (rnd, text, side, "，本来可以不接招" if forced else ""))
+    return top
+
+
 def guess(view):
     """替真人推一遍身份：每个没翻牌的人是各身份的可能性，附上最说明问题的几件事。"""
-    style = {"推理": 1.0, "多疑": 0.4, "记仇": 0, "激进": 0.5, "留牌": 0.5, "随性": 0, "伪装": 0}
-    odds, names = infer(view, style), {p["seat"]: p["name"] for p in view["players"]}
-    events = {e["n"]: e["text"] for e in view.get("events", ())}
-    out = []
-    for p in view["players"]:
-        s = p["seat"]
-        if s == view["me"]["seat"] or p["role"] or not p["alive"]:
-            continue
-        clues, kinds = [], {}
-        for a in view.get("acts", ()):
-            if a["from"] != s:
-                continue
-            one = {r: 0.0 for r in ROLES}
-            weigh(one, a, kinds, 0.6)
-            tilt = one["忠臣"] - one["反贼"]
-            near = [events[n] for n in (a["n"], a["n"] + 1, a["n"] - 1) if n in events]
-            text = next((t for t in near if p["name"] in t and names[a["to"]] in t), None) or next((t for t in near if p["name"] in t), "")
-            clues.append((abs(tilt), a["round"], "偏忠" if tilt > 0 else "偏反", text, a.get("forced")))
-        top, seen = [], set()
-        for w, rnd, side, text, forced in sorted(clues, key=lambda x: -x[0]):
-            if w < 0.15 or text in seen or len(top) == 3:
-                continue
-            seen.add(text)
-            top.append("第 %d 轮：%s（%s%s）" % (rnd, text, side, "，本来可以不接招" if forced else ""))
-        out.append({"seat": s, "name": p["name"], "general": p["general"], "odds": {r: round(x, 2) for r, x in odds[s].items()}, "why": top})
-    return out
+    style = dict(STYLE, 推理=1.0, 记仇=0, 随性=0, 伪装=0, 固执=0, 从众=0)
+    odds = infer(view, style)
+    return [{"seat": p["seat"], "name": p["name"], "general": p["general"],
+             "odds": {r: round(x, 2) for r, x in odds[p["seat"]].items()}, "why": _why(view, p["seat"])}
+            for p in view["players"] if p["seat"] != view["me"]["seat"] and not p["role"] and p["alive"]]
+
+
+def image(view):
+    """不知道我底牌的旁观者，此刻怎么看我。身份已经亮了就是 None。"""
+    seat = view["me"]["seat"]
+    odds = (view.get("public_read") or {}).get(str(seat))
+    return {"odds": odds, "why": _why(view, seat)} if odds and view["me"]["alive"] else None
 
 
 def thought(view, style=None):
@@ -1117,6 +1195,12 @@ def speak(view, rng, style=None):
         out["claim"] = "忠臣"
     if all((s, v) in said for k, v in (("doubt", -1), ("trust", 1)) for s in out.get(k, ())) and "claim" not in out:
         return None                     # 说过的话不重复
+    side, who = ("偏反", out.get("doubt")) if out.get("doubt") else ("偏忠", out.get("trust"))
+    if who:                             # 话要有出处：挑一件自己看得懂的公开的事当理由，骗人的也一样
+        best = next((c for c in clues(view, who[0], m.style["推理"], 1 - m.style["多疑"]) if c[1] == side and c[0] >= 0.15
+                     and sum(p["name"] in c[3] for p in m.pl.values()) > 1), None)
+        if best:
+            out["because"] = best[5]
     return out or None
 
 
